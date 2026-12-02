@@ -58,7 +58,6 @@ class LinearClient:
         self.state = state
         self._http = http or httpx.AsyncClient(timeout=30.0)
         self._owns_http = http is None
-        self._refresh_locks: dict[str, asyncio.Lock] = {}
 
     async def close(self) -> None:
         if self._owns_http:
@@ -109,14 +108,14 @@ class LinearClient:
         query: str,
         variables: dict[str, Any],
     ) -> dict[str, Any]:
-        installation = await self._fresh_installation(organization_id)
+        token = await self.access_token(organization_id)
         try:
-            return await self._graphql_with_token(installation.access_token, query, variables)
+            return await self._graphql_with_token(token, query, variables)
         except LinearApiError as exc:
             if "authentication" not in str(exc).lower():
                 raise
-        installation = await self._refresh(organization_id, force=True)
-        return await self._graphql_with_token(installation.access_token, query, variables)
+        token = await self.access_token(organization_id, rejected_token=token)
+        return await self._graphql_with_token(token, query, variables)
 
     async def workspace_profile(self, organization_id: str) -> LinearWorkspaceProfile:
         """Optional display metadata must not race token rotation for real agent work."""
@@ -357,18 +356,14 @@ class LinearClient:
         parsed = httpx.URL(url)
         if parsed.scheme != "https" or parsed.host != "uploads.linear.app":
             raise LinearApiError("Linear attachment URL must use https://uploads.linear.app")
-        installation = await self._fresh_installation(organization_id)
+        token = await self.access_token(organization_id)
         try:
-            return await self._download_file_with_token(
-                url, installation.access_token, max_bytes=max_bytes
-            )
+            return await self._download_file_with_token(url, token, max_bytes=max_bytes)
         except LinearApiError as exc:
             if "authentication" not in str(exc).lower():
                 raise
-        installation = await self._refresh(organization_id, force=True)
-        return await self._download_file_with_token(
-            url, installation.access_token, max_bytes=max_bytes
-        )
+        token = await self.access_token(organization_id, rejected_token=token)
+        return await self._download_file_with_token(url, token, max_bytes=max_bytes)
 
     async def _download_file_with_token(
         self,
@@ -412,7 +407,7 @@ class LinearClient:
                 f"Linear attachment download failed: {exc}", retryable=True
             ) from exc
 
-    async def _fresh_installation(self, organization_id: str) -> LinearInstallation:
+    def _installation(self, organization_id: str) -> LinearInstallation:
         installation = self.state.installation(organization_id)
         if installation is None:
             raise LinearApiError(
@@ -422,22 +417,17 @@ class LinearClient:
             raise LinearApiError(
                 "The Linear workspace was authorized for a different OAuth Client ID; reconnect it"
             )
-        if installation.expires_at <= time.time() + 60:
-            return await self._refresh(organization_id)
         return installation
 
-    async def _refresh(self, organization_id: str, *, force: bool = False) -> LinearInstallation:
-        lock = self._refresh_locks.setdefault(organization_id, asyncio.Lock())
-        async with lock:
-            installation = self.state.installation(organization_id)
-            if installation is None:
-                raise LinearApiError(
-                    f"No Linear OAuth installation for organization {organization_id}"
-                )
-            if installation.oauth_client_id != self.config.client_id:
-                raise LinearApiError("Linear authorization changed; reconnect the workspace")
-            if not force and installation.expires_at > time.time() + 60:
-                return installation
+    async def access_token(self, organization_id: str, *, rejected_token: str | None = None) -> str:
+        """Read the live installation, sharing refresh with other Linear clients."""
+        installation = self._installation(organization_id)
+        if installation.expires_at > time.time() + 60 and installation.access_token != rejected_token:
+            return installation.access_token
+        async with self.state.installation_lock(organization_id):
+            installation = self._installation(organization_id)
+            if installation.expires_at > time.time() + 60 and installation.access_token != rejected_token:
+                return installation.access_token
             token = await self._token_request(
                 {
                     "grant_type": "refresh_token",
@@ -470,7 +460,7 @@ class LinearClient:
                     "Linear authorization changed during token refresh; retry the request",
                     retryable=True,
                 )
-            return refreshed
+            return refreshed.access_token
 
     async def _token_request(self, form: dict[str, str]) -> dict[str, Any]:
         try:

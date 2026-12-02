@@ -1337,6 +1337,10 @@ export interface McpPresetInfo {
   docs_url: string;
   transport: "stdio" | "streamableHttp" | "sse" | "oauth" | string;
   auth?: "oauth" | null;
+  linear_channel?: {
+    workspace_id: string | null;
+    workspaces: Array<{ organization_id: string; organization_name: string }>;
+  };
   use_proxy?: boolean;
   requires: string;
   note: string;

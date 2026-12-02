@@ -409,6 +409,9 @@ class GatewayConfig(Base):
     heartbeat: HeartbeatConfig = Field(default_factory=HeartbeatConfig)
 
 
+LINEAR_MCP_URL = "https://mcp.linear.app/mcp"
+
+
 class MCPServerConfig(Base):
     """MCP server connection configuration (stdio or HTTP)."""
 
@@ -423,6 +426,21 @@ class MCPServerConfig(Base):
     use_proxy: bool = False
     tool_timeout: int = 30  # seconds before a tool call is cancelled
     enabled_tools: list[str] = Field(default_factory=lambda: ["*"])  # Only register these tools; accepts raw MCP names or wrapped mcp_<server>_<tool> names; ["*"] = all capabilities (tools, resources, prompts); any restriction = only listed tools, no resources/prompts
+    linear_workspace_id: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
+
+    @model_validator(mode="after")
+    def _validate_linear_workspace(self) -> MCPServerConfig:
+        if self.linear_workspace_id is not None and (
+            self.url != LINEAR_MCP_URL
+            or self.type != "streamableHttp"
+            or self.auth is not None
+            or self.command
+            or self.headers
+        ):
+            raise ValueError(
+                "A Linear workspace link requires the official Linear MCP endpoint without custom authentication"
+            )
+        return self
 
 
 class ToolsConfig(Base):
@@ -547,6 +565,11 @@ class Config(BaseSettings):
     def bind_source_path(self, path: Path) -> None:
         """Record the config file that owns instance-level runtime data."""
         self._source_path = path.expanduser().resolve(strict=False)
+
+    @property
+    def source_path(self) -> Path | None:
+        """Return the configuration path that owns this runtime."""
+        return self._source_path
 
     @property
     def runtime_data_dir(self) -> Path | None:

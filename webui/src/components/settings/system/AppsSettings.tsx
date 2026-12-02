@@ -1390,6 +1390,8 @@ function mcpPresetStatusLabel(
       return tx("settings.mcp.statusConfigured", "Configured");
     case "missing_credentials":
       return tx("settings.mcp.statusMissingCredentials", "Needs key");
+    case "linear_channel_required":
+      return tx("settings.mcp.linearChannelRequired", "Workspace disconnected");
     case "missing_dependency":
       return tx("settings.mcp.statusMissingDependency", "Needs dependency");
     case "coming_soon":

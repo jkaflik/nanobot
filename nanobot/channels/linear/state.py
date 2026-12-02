@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -11,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 
+from filelock import AsyncFileLock
+
 from nanobot.config.paths import get_config_path, get_runtime_subdir
 
 
@@ -19,8 +22,8 @@ class LinearInstallation:
     organization_id: str
     oauth_client_id: str
     app_user_id: str
-    access_token: str
-    refresh_token: str
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
     expires_at: float
     scope: tuple[str, ...] = ()
     organization_name: str = ""
@@ -124,6 +127,11 @@ class LinearStateStore:
                     (oauth_client_id,),
                 ).fetchone()
         return row is not None
+
+    def installation_lock(self, organization_id: str) -> AsyncFileLock:
+        """Serialize refresh and revocation across clients of this installation."""
+        key = hashlib.sha256(organization_id.encode()).hexdigest()
+        return AsyncFileLock(self.path.with_name(f"{self.path.name}-{key}.lock"))
 
     def save_installation(
         self, installation: LinearInstallation, *, reauthorize: bool = False,

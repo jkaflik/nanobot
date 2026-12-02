@@ -11,6 +11,7 @@ import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from contextlib import AsyncExitStack, suppress
 from functools import partial
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, cast
 
 import httpx
@@ -985,6 +986,7 @@ async def connect_mcp_servers(
     *,
     oauth_handlers: Mapping[str, MCPOAuthHandlers] | None = None,
     network: NetworkConfig | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, MCPConnection]:
     """Connect to configured MCP servers and register their tools, resources, prompts.
 
@@ -1033,8 +1035,15 @@ async def connect_mcp_servers(
                     )
                     return None
 
-            oauth_auth: httpx.Auth | None = None
-            if cfg.auth == "oauth":
+            http_auth: httpx.Auth | None = None
+            linear_workspace_id = cfg.linear_workspace_id
+            if linear_workspace_id is not None:
+                from nanobot.channels.linear.mcp_auth import create_linear_mcp_auth
+
+                http_auth = await create_linear_mcp_auth(
+                    linear_workspace_id, server_stack, config_path=config_path,
+                )
+            elif cfg.auth == "oauth":
                 if transport_type not in {"sse", "streamableHttp"}:
                     logger.warning(
                         "MCP server '{}': OAuth requires an SSE or Streamable HTTP transport",
@@ -1047,7 +1056,7 @@ async def connect_mcp_servers(
                 )
 
                 try:
-                    oauth_auth = await create_mcp_oauth_auth(
+                    http_auth = await create_mcp_oauth_auth(
                         name,
                         cfg.url,
                         (oauth_handlers or {}).get(name),
@@ -1096,8 +1105,8 @@ async def connect_mcp_servers(
                 sse_kwargs: dict[str, Any] = {
                     "httpx_client_factory": httpx_client_factory,
                 }
-                if oauth_auth is not None:
-                    sse_kwargs["auth"] = oauth_auth
+                if http_auth is not None:
+                    sse_kwargs["auth"] = http_auth
                 read, write = await server_stack.enter_async_context(
                     sse_client(cfg.url, **sse_kwargs)
                 )
@@ -1109,7 +1118,7 @@ async def connect_mcp_servers(
                 http_client_kwargs: dict[str, Any] = {
                     "headers": cfg.headers or None,
                     "event_hooks": {"request": [check_request]},
-                    "follow_redirects": True,
+                    "follow_redirects": linear_workspace_id is None,
                     # Read must outlast the tool call itself; otherwise a slow tool
                     # fails with ReadTimeout before tool_timeout is reached.
                     "timeout": httpx.Timeout(
@@ -1119,8 +1128,8 @@ async def connect_mcp_servers(
                     ),
                     **_pinned_transport_kwargs(proxy),
                 }
-                if oauth_auth is not None:
-                    http_client_kwargs["auth"] = oauth_auth
+                if http_auth is not None:
+                    http_client_kwargs["auth"] = http_auth
                 http_client = await server_stack.enter_async_context(
                     httpx.AsyncClient(**http_client_kwargs)
                 )
@@ -1380,10 +1389,10 @@ def _configured_servers(config: Config) -> dict[str, MCPServerConfig]:
     )
 
 
-def _load_current_servers() -> tuple[dict[str, MCPServerConfig], NetworkConfig]:
+def _load_current_servers(config_path: Path | None) -> tuple[dict[str, MCPServerConfig], NetworkConfig]:
     from nanobot.config.loader import load_config, resolve_config_env_vars
 
-    config = resolve_config_env_vars(load_config())
+    config = resolve_config_env_vars(load_config(config_path), config_path=config_path)
     return _configured_servers(config), config.network
 
 
@@ -1397,11 +1406,13 @@ class MCPProvider:
         *,
         server_loader: MCPServerLoader | None = None,
         network: NetworkConfig | None = None,
+        config_path: Path | None = None,
     ) -> None:
         self._servers = dict(servers)
         self._network = (network or NetworkConfig()).model_copy(deep=True)
         self._registry = registry
-        self._server_loader = server_loader or _load_current_servers
+        self._server_loader = server_loader or partial(_load_current_servers, config_path)
+        self._config_path = config_path
         self._connections: dict[str, MCPConnection] = {}
         self._runtime_statuses: dict[str, MCPRuntimeStatus] = {}
         self._lock = asyncio.Lock()
@@ -1420,7 +1431,15 @@ class MCPProvider:
             registry,
             server_loader=server_loader,
             network=config.network,
+            config_path=config.source_path,
         )
+
+    async def _connect_servers(self, servers: dict[str, MCPServerConfig]) -> dict[str, MCPConnection]:
+        if any(cfg.linear_workspace_id is not None for cfg in servers.values()):
+            return await connect_mcp_servers(
+                servers, self._registry, network=self._network, config_path=self._config_path,
+            )
+        return await connect_mcp_servers(servers, self._registry, network=self._network)
 
     @property
     def configured_server_names(self) -> set[str]:
@@ -1490,7 +1509,7 @@ class MCPProvider:
                 return
             self._set_runtime_status(missing_servers, "connecting")
             try:
-                connected = await connect_mcp_servers(missing_servers, self._registry, network=self._network)
+                connected = await self._connect_servers(missing_servers)
                 if self._closing:
                     await _close_mcp_connections(connected)
                     return
@@ -1582,7 +1601,7 @@ class MCPProvider:
             if to_connect:
                 self._set_runtime_status(to_connect, "connecting")
                 try:
-                    connected = await connect_mcp_servers(to_connect, self._registry, network=self._network)
+                    connected = await self._connect_servers(to_connect)
                 except BaseException:
                     self._set_runtime_status(to_connect, "failed")
                     raise
@@ -1694,11 +1713,7 @@ class MCPProvider:
             await self._close_server(server_name)
 
             self._set_runtime_status({server_name}, "connecting")
-            connected = await connect_mcp_servers(
-                {server_name: cfg},
-                self._registry,
-                network=self._network,
-            )
+            connected = await self._connect_servers({server_name: cfg})
             if self._closing:
                 await _close_mcp_connections(connected)
                 return None

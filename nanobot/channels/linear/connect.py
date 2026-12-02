@@ -269,25 +269,26 @@ class LinearConnectStore:
     async def disconnect(self, organization_id: str) -> dict[str, Any]:
         config = _load_linear_config()
         state = LinearStateStore()
-        installation = state.installation(organization_id)
-        if installation is None or installation.oauth_client_id != config.client_id:
-            raise ChannelConnectError("Linear workspace is not connected", status=404)
-        client = LinearClient(config, state)
-        try:
-            await client.revoke_installation(installation)
-        except LinearApiError as exc:
-            raise ChannelConnectError(
-                f"Unable to revoke the Linear workspace authorization: {exc}",
-                status=502,
-            ) from exc
-        finally:
-            await client.close()
-        removed = state.delete_installation(organization_id, expected=installation)
-        if not removed and state.installation(organization_id) is not None:
-            raise ChannelConnectError(
-                "Linear workspace authorization changed while disconnecting. Refresh and try again.",
-                status=409,
-            )
+        async with state.installation_lock(organization_id):
+            installation = state.installation(organization_id)
+            if installation is None or installation.oauth_client_id != config.client_id:
+                raise ChannelConnectError("Linear workspace is not connected", status=404)
+            client = LinearClient(config, state)
+            try:
+                await client.revoke_installation(installation)
+            except LinearApiError as exc:
+                raise ChannelConnectError(
+                    f"Unable to revoke the Linear workspace authorization: {exc}",
+                    status=502,
+                ) from exc
+            finally:
+                await client.close()
+            removed = state.delete_installation(organization_id, expected=installation)
+            if not removed and state.installation(organization_id) is not None:
+                raise ChannelConnectError(
+                    "Linear workspace authorization changed while disconnecting. Refresh and try again.",
+                    status=409,
+                )
         installations = _installation_payloads(state, config.client_id)
         return {
             "session_id": "",

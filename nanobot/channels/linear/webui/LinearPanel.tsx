@@ -7,6 +7,7 @@ import { channelValuesForSubmit, defaultChannelFieldValues } from "@/components/
 import { channelSetup } from "@/components/settings/channels/ChannelIdentity";
 import { useEditCompletion } from "@/components/settings/shared/useEditCompletion";
 import { configureChannel, disableNanobotFeature, fetchNanobotFeatures } from "@/lib/api";
+import { getToolsCatalog } from "@/lib/tools-catalog-cache";
 import { useClient } from "@/providers/ClientProvider";
 
 import { manageLinearWorkspace } from "./api";
@@ -57,6 +58,7 @@ export function LinearPanel({
     feature.config_values?.["channels.linear.clientId"],
     feature.config_values?.[PUBLIC_BASE_URL_KEY],
   ]));
+  const toolsCatalog = getToolsCatalog(client, token);
   const { installations: cachedInstallations, logos, loading: loadingInstallations,
     error: inspectionError } = useSyncExternalStore(workspaceStore.subscribe, workspaceStore.getSnapshot);
   const installations = cachedInstallations ?? [];
@@ -92,6 +94,7 @@ export function LinearPanel({
   ]);
   const forgetWorkspaceMembers = (organizationId: string) => {
     linearMemberAccessStore(client, token, memberConfigScope, organizationId).invalidate();
+    toolsCatalog.invalidateMcpPresets();
   };
   const credentialsSaved = fields.filter((field) => !field.optional).every((field) =>
     configuredFields.has(field.key) || Boolean(feature.config_values?.[field.key]?.trim()),
@@ -177,6 +180,7 @@ export function LinearPanel({
           editableFields.map((field) => [field.key, field.secret ? "" : current[field.key] ?? ""]),
         ));
         if (payload.nanobot_features) onFeaturesUpdate(payload.nanobot_features);
+        toolsCatalog.invalidateMcpPresets();
         setSaved(true);
         return true;
       } catch (err) {
@@ -191,7 +195,7 @@ export function LinearPanel({
     if (savePromiseRef.current === save) savePromiseRef.current = null;
     return result;
   }, [resetting, actionKey, connecting, client, feature.name, editableFields, fieldValues,
-    touchedFields, clearedSecrets, onFeaturesUpdate]);
+    touchedFields, clearedSecrets, onFeaturesUpdate, toolsCatalog]);
 
   const edits = useEditCompletion(
     { fieldValues, clearedSecrets: [...clearedSecrets] }, dirty, saveSettings, true, feature.name,
@@ -218,6 +222,7 @@ export function LinearPanel({
         // Explicit, single-field commit: blur, visibility toggles and cancellation never save.
         const payload = await configureChannel(client, feature.name, { [key]: value });
         if (!payload.saved) throw new Error("Secret was not saved");
+        toolsCatalog.invalidateMcpPresets();
         onFeaturesUpdate(payload.nanobot_features ?? await fetchNanobotFeatures(token));
         setSaved(true);
       } finally {
@@ -263,8 +268,9 @@ export function LinearPanel({
       }} />}
     renderConnectFlow={(renderActions) => <LinearConnectFlow key={connectionGeneration} token={token} feature={feature}
       connectRequestId={connectRequestId} connected={feature.runtime_status === "running" && installations.length > 0}
-      idleLabel={tx("custom.connect", "Connect Linear")} onFeaturesUpdate={(payload) => {
-        onFeaturesUpdate(payload);
+       idleLabel={tx("custom.connect", "Connect Linear")} onFeaturesUpdate={(payload) => {
+         toolsCatalog.invalidateMcpPresets();
+         onFeaturesUpdate(payload);
         void workspaceStore.load(true);
       }} onActiveChange={setConnecting} renderActions={renderActions} />} /></div>;
 }

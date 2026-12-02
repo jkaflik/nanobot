@@ -29,11 +29,12 @@ from nanobot.agent.tools.mcp_oauth import (
 from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.apps.cli import CliAppManager
 from nanobot.apps.protocol import app_manifest, compact_dict
+from nanobot.channels.linear.mcp_auth import LinearMCPWorkspace, linear_mcp_workspaces
 from nanobot.config.errors import ConfigLoadError
 from nanobot.config.loader import load_config, resolve_config_env_vars, save_config
 from nanobot.config.network import NetworkConfig
 from nanobot.config.paths import get_runtime_subdir
-from nanobot.config.schema import MCPServerConfig
+from nanobot.config.schema import LINEAR_MCP_URL, MCPServerConfig
 from nanobot.utils.helpers import ensure_dir
 from nanobot.webui.mcp_presets import MCP_PRESETS, McpPreset, McpPresetField
 from nanobot.webui.settings_contracts import QueryParams, parameter_value
@@ -358,12 +359,18 @@ def _config_available(cfg: MCPServerConfig | None) -> bool:
     return False
 
 
-def _status_for(preset: McpPreset, cfg: MCPServerConfig | None) -> str:
+def _status_for(
+    name: str, cfg: MCPServerConfig | None, linear_workspaces: set[str], preset: McpPreset | None,
+) -> str:
     if cfg is None:
-        return "not_installed" if preset.install_supported else "coming_soon"
-    if any(field.required and not _field_configured(field, cfg) for field in preset.fields):
+        return "not_installed" if preset is not None and preset.install_supported else "coming_soon"
+    if preset is not None and any(
+        field.required and not _field_configured(field, cfg) for field in preset.fields
+    ):
         return "missing_credentials"
-    if cfg.auth == "oauth" and not mcp_oauth_has_credentials(preset.name, cfg.url):
+    if cfg.linear_workspace_id is not None and cfg.linear_workspace_id not in linear_workspaces:
+        return "linear_channel_required"
+    if cfg.auth == "oauth" and not mcp_oauth_has_credentials(name, cfg.url):
         return "authorization_required"
     if cfg.command and not _command_available(cfg.command):
         return "missing_dependency"
@@ -486,10 +493,37 @@ def _custom_manifest(name: str, cfg: MCPServerConfig) -> dict[str, Any]:
     )
 
 
-def _preset_payload(preset: McpPreset, configured_servers: dict[str, MCPServerConfig]) -> dict[str, Any]:
+def _is_linear_mcp(cfg: MCPServerConfig | None) -> bool:
+    return cfg is None or (
+        cfg.url == LINEAR_MCP_URL and cfg.type in {None, "streamableHttp"} and not cfg.command
+    )
+
+
+def _linear_channel_payload(
+    cfg: MCPServerConfig | None, workspaces: list[LinearMCPWorkspace],
+) -> dict[str, Any]:
+    return {
+        "linear_channel": {
+            "workspace_id": cfg.linear_workspace_id if cfg is not None else None,
+            "workspaces": workspaces,
+        },
+    }
+
+
+def _linear_workspace_ids(workspaces: list[LinearMCPWorkspace]) -> set[str]:
+    return {workspace["organization_id"] for workspace in workspaces}
+
+
+def _preset_payload(
+    preset: McpPreset,
+    configured_servers: dict[str, MCPServerConfig],
+    linear_workspaces: list[LinearMCPWorkspace],
+) -> dict[str, Any]:
     cfg = configured_servers.get(preset.name)
-    status = _status_for(preset, cfg)
-    configured = cfg is not None and status not in {"missing_credentials", "authorization_required"}
+    status = _status_for(preset.name, cfg, _linear_workspace_ids(linear_workspaces), preset)
+    configured = cfg is not None and status not in {
+        "missing_credentials", "authorization_required", "linear_channel_required",
+    }
     logo_url = _favicon_url(preset.brand_domain)
     return {
         "name": preset.name,
@@ -514,6 +548,7 @@ def _preset_payload(preset: McpPreset, configured_servers: dict[str, MCPServerCo
         "enabled_tools": _tool_allowlist(cfg),
         "source": "preset",
         "manifest": _preset_manifest(preset, logo_url=logo_url),
+        **(_linear_channel_payload(cfg, linear_workspaces) if preset.name == "linear" and _is_linear_mcp(cfg) else {}),
     }
 
 
@@ -522,15 +557,13 @@ def _custom_payload(
     cfg: MCPServerConfig,
     *,
     tool_names: list[str] | None = None,
+    linear_workspaces: list[LinearMCPWorkspace],
 ) -> dict[str, Any]:
     transport = cfg.type
     if not transport:
         transport = "stdio" if cfg.command else ("sse" if cfg.url.rstrip("/").endswith("/sse") else "streamableHttp")
-    if cfg.auth == "oauth" and not mcp_oauth_has_credentials(name, cfg.url):
-        status = "authorization_required"
-    else:
-        status = "missing_dependency" if cfg.command and not _command_available(cfg.command) else "configured"
-    configured = status != "authorization_required"
+    status = _status_for(name, cfg, _linear_workspace_ids(linear_workspaces), None)
+    configured = status not in {"authorization_required", "linear_channel_required"}
     return {
         "name": name,
         "display_name": name,
@@ -555,6 +588,7 @@ def _custom_payload(
         "tool_names": tool_names or [],
         "source": "custom",
         "manifest": _custom_manifest(name, cfg),
+        **(_linear_channel_payload(cfg, linear_workspaces) if cfg.linear_workspace_id is not None else {}),
     }
 
 
@@ -595,13 +629,14 @@ def mcp_presets_payload(
 ) -> dict[str, Any]:
     config = load_config(config_path) if config_path is not None else load_config()
     known = _known_preset_names()
+    linear_workspaces = linear_mcp_workspaces(config)
     preset_rows = [
-        _preset_payload(preset, config.tools.mcp_servers)
+        _preset_payload(preset, config.tools.mcp_servers, linear_workspaces)
         | ({"tool_names": tool_preview.get(preset.name, [])} if tool_preview and preset.name in tool_preview else {})
         for preset in MCP_PRESETS
     ]
     custom_rows = [
-        _custom_payload(name, cfg, tool_names=(tool_preview or {}).get(name))
+        _custom_payload(name, cfg, tool_names=(tool_preview or {}).get(name), linear_workspaces=linear_workspaces)
         for name, cfg in sorted(config.tools.mcp_servers.items())
         if name not in known
     ]
@@ -797,21 +832,24 @@ async def mcp_presets_test_action(
     if cfg is None:
         raise McpPresetError(f"{display_name} is not enabled", status=404)
 
-    def _preflight_status() -> tuple[str, bool]:
-        cmd_ok = True if not cfg.command else _command_available(cfg.command)
-        resolved = (
-            _status_for(preset, cfg)
-            if preset is not None
-            else ("missing_dependency" if not cmd_ok else "configured")
+    def _preflight_status() -> str:
+        workspaces: set[str] = (
+            _linear_workspace_ids(linear_mcp_workspaces(config))
+            if cfg.linear_workspace_id is not None else set()
         )
-        return resolved, cmd_ok
+        return _status_for(name, cfg, workspaces, preset)
 
-    status, cmd_available = await asyncio.to_thread(_preflight_status)
-    if status == "missing_credentials":
+    status = await asyncio.to_thread(_preflight_status)
+    if status in {"missing_credentials", "linear_channel_required"}:
+        message, error = (
+            ("Reconnect the workspace in Linear channel settings.", "Linear workspace disconnected")
+            if status == "linear_channel_required"
+            else (f"{display_name} is missing required credentials.", "missing credentials")
+        )
         last_action: dict[str, Any] = {
             "ok": False,
-            "message": f"{display_name} is missing required credentials.",
-            "error": "missing credentials",
+            "message": message,
+            "error": error,
             "tool_count": 0,
             "tool_names": [],
             "checked_at": _checked_at(),
@@ -820,7 +858,7 @@ async def mcp_presets_test_action(
             mcp_presets_payload, last_action=last_action, config_path=config_path,
         )
 
-    if cfg.command and not cmd_available:
+    if status == "missing_dependency":
         last_action = {
             "ok": False,
             "message": f"{display_name} requires '{cfg.command}' on PATH.",
@@ -837,8 +875,14 @@ async def mcp_presets_test_action(
     stacks: dict[str, Any] = {}
     inspection_cfg = cfg.model_copy(update={"enabled_tools": ["*"]})
     try:
+        servers = {name: inspection_cfg}
+        connection = (
+            connect_mcp_servers(servers, registry, network=config.network, config_path=config_path)
+            if cfg.linear_workspace_id is not None else
+            connect_mcp_servers(servers, registry, network=config.network)
+        )
         stacks = await asyncio.wait_for(
-            connect_mcp_servers({name: inspection_cfg}, registry, network=config.network),
+            connection,
             timeout=_test_timeout(cfg),
         )
         tool_prefix = f"mcp_{name}_"
@@ -1282,9 +1326,23 @@ def mcp_presets_action(
         if preset is None:
             raise McpPresetError("unknown MCP preset", status=404)
         cfg = _materialize_server(preset, query, existing)
+        workspace_id = _query_value(query, "linear_workspace_id")
+        if workspace_id is not None:
+            if name != "linear" or not _is_linear_mcp(existing):
+                raise McpPresetError("Only the official Linear MCP preset can use a Linear channel connection")
+            if workspace_id not in _linear_workspace_ids(linear_mcp_workspaces(config)):
+                raise McpPresetError("Connect this workspace in Linear channel settings first", status=409)
+            cfg = _clone_server(cfg.model_copy(update={
+                "type": "streamableHttp",
+                "auth": None,
+                "headers": {},
+                "linear_workspace_id": workspace_id,
+            }))
         _validate_proxy(cfg, config.network)
         config.tools.mcp_servers[preset.name] = cfg
         save_config(config, config_path)
+        if workspace_id is not None and (existing is None or existing.linear_workspace_id is None):
+            delete_mcp_oauth_credentials(name)
         payload = mcp_presets_payload(
             last_action=_action_message(action, preset),
             config_path=config_path,

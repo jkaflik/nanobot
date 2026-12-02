@@ -134,6 +134,36 @@ describe("McpManagementDialog", () => {
     expect(onOAuthConnect).toHaveBeenCalledWith("docs", true, { use_proxy: "true" });
   });
 
+  it("uses the chosen Linear channel workspace without opening OAuth", () => {
+    const onAction = vi.fn();
+    const onOAuthConnect = vi.fn();
+    const workspaces = [
+      { organization_id: "one", organization_name: "Workspace One" },
+      { organization_id: "two", organization_name: "Workspace Two" },
+    ];
+    const linearPreset: McpPresetInfo = {
+      ...connectedPreset, name: "linear", display_name: "Linear", auth: "oauth",
+      installed: false, configured: false, status: "not_installed", runtime_status: undefined,
+      linear_channel: { workspace_id: null, workspaces },
+    };
+    const { updateDialog } = renderDialog({
+      initialTab: "connection", onAction, onOAuthConnect, preset: linearPreset,
+    });
+
+    const connect = screen.getByRole("button", { name: "Use Linear channel connection" });
+    expect(connect).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Sign in separately" })).toBeEnabled();
+    fireEvent.change(screen.getByRole("combobox", { name: "Linear workspace" }), { target: { value: "two" } });
+    fireEvent.click(connect);
+    expect(onAction).toHaveBeenCalledWith("enable", "linear", { linear_workspace_id: "two", use_proxy: "false" });
+    expect(onOAuthConnect).not.toHaveBeenCalled();
+
+    updateDialog({ ...linearPreset, linear_channel: { workspace_id: null, workspaces: workspaces.slice(0, 1) } });
+    expect(connect).toBeEnabled();
+    fireEvent.click(connect);
+    expect(onAction).toHaveBeenLastCalledWith("enable", "linear", { linear_workspace_id: "one", use_proxy: "false" });
+  });
+
   it("does not offer a proxy switch for stdio servers", () => {
     renderDialog({ initialTab: "connection", preset: { ...connectedPreset, transport: "stdio" } });
     expect(screen.queryByRole("switch", { name: "Use proxy" })).not.toBeInTheDocument();

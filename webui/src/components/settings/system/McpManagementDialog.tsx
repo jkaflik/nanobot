@@ -247,6 +247,10 @@ export function McpManagementDialog({
               requiredFieldsComplete={requiredFieldsComplete}
               onFieldChange={onFieldChange}
               onConnect={connect}
+              onUseLinearChannel={(workspaceId) => {
+                onOpenChange(false);
+                onAction("enable", preset.name, { ...connectionValues, linear_workspace_id: workspaceId });
+              }}
               onRemove={() => {
                 onOpenChange(false);
                 onAction("remove", preset.name);
@@ -549,6 +553,7 @@ function ConnectionPanel({
   requiredFieldsComplete,
   onFieldChange,
   onConnect,
+  onUseLinearChannel,
   onRemove,
 }: {
   preset: McpPresetInfo;
@@ -560,17 +565,22 @@ function ConnectionPanel({
   onConfigureProxy?: () => void;
   onFieldChange: (presetName: string, fieldName: string, value: string) => void;
   onConnect: () => void;
+  onUseLinearChannel: (workspaceId: string) => void;
   onRemove: () => void;
 }) {
   const { t } = useTranslation();
   const tx = (key: string, fallback: string) => t(key, { defaultValue: fallback });
   const configuredInstalled = preset.installed && preset.configured;
   const hasFields = preset.required_fields.length > 0;
-  const authentication = preset.auth === "oauth"
-    ? "OAuth"
-    : hasFields
-      ? tx("settings.mcp.credentials", "Credentials")
-      : tx("settings.mcp.none", "None");
+  const linearChannel = preset.linear_channel;
+  const linkedWorkspaceId = linearChannel?.workspace_id;
+  const authentication = linkedWorkspaceId
+    ? tx("settings.mcp.linearChannel", "Linear channel")
+    : preset.auth === "oauth"
+      ? "OAuth"
+      : hasFields
+        ? tx("settings.mcp.credentials", "Credentials")
+        : tx("settings.mcp.none", "None");
   const connectionLabel = preset.transport === "stdio"
     ? tx("settings.mcp.command", "Command")
     : tx("settings.mcp.endpointLabel", "Endpoint");
@@ -638,6 +648,16 @@ function ConnectionPanel({
         </div>
       ) : null}
 
+      {linearChannel && (linkedWorkspaceId || linearChannel.workspaces.length > 0) ? (
+        <LinearChannelConnection
+          connection={linearChannel}
+          canLink={preset.name === "linear"}
+          busy={busy}
+          connectBusy={connectBusy}
+          onConnect={onUseLinearChannel}
+        />
+      ) : null}
+
       {preset.transport !== "stdio" ? (
         <ProxySettingsControl
           className="rounded-control bg-muted/40 px-4 py-3.5"
@@ -681,7 +701,7 @@ function ConnectionPanel({
         </section>
       ) : null}
 
-      {!configuredInstalled && preset.install_supported ? (
+      {!configuredInstalled && !linkedWorkspaceId && preset.install_supported ? (
         <div className="flex justify-end">
           <Button
             type="button"
@@ -694,7 +714,9 @@ function ConnectionPanel({
             ) : (
               <Server className="mr-1.5 h-3.5 w-3.5" aria-hidden />
             )}
-            {connectLabel}
+            {linearChannel?.workspaces.length
+              ? tx("settings.mcp.linearSeparateLogin", "Sign in separately")
+              : connectLabel}
           </Button>
         </div>
       ) : null}
@@ -719,6 +741,82 @@ function ConnectionPanel({
         </section>
       ) : null}
     </div>
+  );
+}
+
+function LinearChannelConnection({
+  connection,
+  canLink,
+  busy,
+  connectBusy,
+  onConnect,
+}: {
+  connection: NonNullable<McpPresetInfo["linear_channel"]>;
+  canLink: boolean;
+  busy: boolean;
+  connectBusy: boolean;
+  onConnect: (workspaceId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const { workspace_id: linkedId, workspaces } = connection;
+  const linkedWorkspace = workspaces.find((workspace) => workspace.organization_id === linkedId);
+  const [draft, setDraft] = useState<string | null>(null);
+  const selected = workspaces.find((workspace) => workspace.organization_id === draft)
+    ?? linkedWorkspace
+    ?? (workspaces.length === 1 ? workspaces[0] : undefined);
+  const workspaceId = selected?.organization_id ?? "";
+  const workspaceName = (workspace: (typeof workspaces)[number]) =>
+    workspace.organization_name || workspace.organization_id;
+  return (
+    <section className="space-y-3 rounded-control bg-muted/40 px-4 py-3.5">
+      <h3 className="text-[13px] font-semibold">
+        {t("settings.mcp.linearChannel", "Linear channel")}
+      </h3>
+      {linkedWorkspace ? (
+        <p className="break-words text-[12.5px] text-muted-foreground">
+          {t("settings.mcp.linearLinkedWorkspace", "Using {{workspace}}", { workspace: workspaceName(linkedWorkspace) })}
+        </p>
+      ) : linkedId ? (
+        <p role="status" className="text-[12.5px] text-destructive">
+          {t("settings.mcp.linearReconnectWorkspace", "Reconnect the workspace in Linear channel settings.")}
+        </p>
+      ) : null}
+      {canLink && workspaces.length ? (
+        <>
+          {workspaces.length > 1 ? (
+            <label className="block space-y-1.5 text-[12.5px]">
+              <span>{t("settings.mcp.linearWorkspace", "Linear workspace")}</span>
+              <select
+                className="block h-10 w-full rounded-control border border-input bg-background px-3 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                value={selected?.organization_id ?? ""}
+                onChange={(event) => setDraft(event.target.value)}
+                disabled={busy}
+              >
+                <option value="" disabled>{t("settings.mcp.linearChooseWorkspace", "Choose a workspace")}</option>
+                {workspaces.map((workspace) => (
+                  <option key={workspace.organization_id} value={workspace.organization_id}>
+                    {workspaceName(workspace)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : !linkedWorkspace && selected ? (
+            <p className="break-words text-[12.5px] text-muted-foreground">{workspaceName(selected)}</p>
+          ) : null}
+          {(!linkedWorkspace || workspaces.length > 1) ? (
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy || !selected || workspaceId === linkedId}
+              onClick={() => onConnect(workspaceId)}
+            >
+              {connectBusy ? <LoadingRing className="mr-1.5 h-3.5 w-3.5" /> : null}
+              {t("settings.mcp.linearUseChannel", "Use Linear channel connection")}
+            </Button>
+          ) : null}
+        </>
+      ) : null}
+    </section>
   );
 }
 

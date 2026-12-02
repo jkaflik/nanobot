@@ -8,6 +8,7 @@ import json
 import socket
 import threading
 import time
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,7 @@ from nanobot.bus.outbound_events import (
 from nanobot.bus.queue import MessageBus
 from nanobot.channels.linear import client as linear_client
 from nanobot.channels.linear import connect as linear_connect
+from nanobot.channels.linear import mcp_auth
 from nanobot.channels.linear import runtime as linear_runtime
 from nanobot.channels.linear.client import LinearApiError, LinearClient, LinearMember
 from nanobot.channels.linear.config import LinearConfig, validate_public_base_url
@@ -37,6 +39,8 @@ from nanobot.channels.linear.runtime import LinearChannel
 from nanobot.channels.linear.server import LinearServerLease, acquire_http_server
 from nanobot.channels.linear.state import LinearInstallation, LinearStateStore
 from nanobot.channels.manager import ChannelManager
+from nanobot.config.loader import save_config
+from nanobot.config.schema import LINEAR_MCP_URL, Config
 
 
 def _config(port: int = 3979) -> LinearConfig:
@@ -761,6 +765,87 @@ async def test_client_revokes_access_and_refresh_tokens_before_disconnect(
         {"token": ["access"], "token_type_hint": ["access_token"]},
         {"token": ["refresh"], "token_type_hint": ["refresh_token"]},
     ]
+
+
+@pytest.mark.asyncio
+async def test_mcp_and_channel_share_refresh_and_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_path = tmp_path / "config.json"
+    monkeypatch.setattr("nanobot.config.loader._current_config_path", config_path)
+    config = Config()
+    config.channels.linear = _config().model_dump(by_alias=True)
+    save_config(config)
+    state = LinearStateStore()
+    state.save_installation(_installation())
+    refresh_started = asyncio.Event()
+    channel_rejected = asyncio.Event()
+    refresh_calls = 0
+    revoked = []
+    sent = []
+
+    async def linear_response(request: httpx.Request) -> httpx.Response:
+        nonlocal refresh_calls
+        if str(request.url) == linear_client.LINEAR_TOKEN_URL:
+            refresh_calls += 1
+            assert parse_qs(request.content.decode())["refresh_token"] == ["refresh"]
+            refresh_started.set()
+            await channel_rejected.wait()
+            return httpx.Response(200, json={
+                "access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600,
+            })
+        if str(request.url) == linear_client.LINEAR_REVOKE_URL:
+            revoked.extend(parse_qs(request.content.decode())["token"])
+            return httpx.Response(200)
+        assert str(request.url) == linear_client.LINEAR_GRAPHQL_URL
+        if request.headers["authorization"] == "Bearer access":
+            channel_rejected.set()
+            return httpx.Response(401)
+        assert request.headers["authorization"] == "Bearer new-access"
+        return httpx.Response(200, json={"data": {"viewer": {"id": "app-user-1"}}})
+
+    def mcp_response(request: httpx.Request) -> httpx.Response:
+        sent.append(request.headers["authorization"])
+        assert str(request.url) == LINEAR_MCP_URL
+        assert json.loads(request.content) == {"method": "tools/list"}
+        if request.headers["authorization"] == "Bearer access":
+            return httpx.Response(401)
+        assert request.headers["authorization"] == "Bearer new-access"
+        return httpx.Response(200)
+
+    async with AsyncExitStack() as stack:
+        linear_http = await stack.enter_async_context(httpx.AsyncClient(transport=httpx.MockTransport(linear_response)))
+
+        def client_factory(config: LinearConfig, state: LinearStateStore) -> LinearClient:
+            return LinearClient(config, state, linear_http)
+
+        monkeypatch.setattr(mcp_auth, "LinearClient", client_factory)
+        monkeypatch.setattr(linear_connect, "LinearClient", client_factory)
+        auth = await mcp_auth.create_linear_mcp_auth("org-1", stack, config_path=config_path)
+        mcp_http = await stack.enter_async_context(httpx.AsyncClient(
+            auth=auth, transport=httpx.MockTransport(mcp_response),
+        ))
+        channel = client_factory(_config(), state)
+
+        async def send_mcp() -> httpx.Response:
+            return await mcp_http.post(LINEAR_MCP_URL, json={"method": "tools/list"})
+
+        async def read_from_channel() -> dict[str, Any]:
+            await refresh_started.wait()
+            return await channel.graphql("org-1", "query { viewer { id } }", {})
+
+        response, result = await asyncio.wait_for(asyncio.gather(send_mcp(), read_from_channel()), timeout=5)
+        assert response.is_success
+        assert result["viewer"]["id"] == "app-user-1"
+        assert refresh_calls == 1
+        with pytest.raises(httpx.RequestError, match="official MCP endpoint"):
+            await mcp_http.post("https://example.com/mcp")
+
+        await linear_connect.LinearConnectStore().disconnect("org-1")
+        assert revoked == ["new-access", "new-refresh"]
+        with pytest.raises(httpx.RequestError, match="reconnect the workspace"):
+            await send_mcp()
+        assert sent == ["Bearer access", "Bearer new-access"]
 
 
 class _FakeLinearClient:

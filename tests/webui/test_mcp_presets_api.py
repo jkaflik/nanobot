@@ -3,18 +3,24 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import time
 from functools import partial
 from pathlib import Path
 
+import httpx
 import pytest
 from mcp.shared.auth import OAuthToken
 
 from nanobot.agent.plugins import AGENT_PLUGIN_MCP_SCHEMA, AGENT_PLUGIN_SCHEMA
+from nanobot.agent.tools import mcp
 from nanobot.agent.tools.mcp_metadata import MCPRuntimeSnapshot
 from nanobot.agent.tools.mcp_oauth import MCPOAuthStorage, mcp_oauth_has_credentials
+from nanobot.agent.tools.registry import ToolRegistry
 from nanobot.apps.cli import CliAppManager
+from nanobot.channels.linear.oauth import LINEAR_SCOPES
+from nanobot.channels.linear.state import LinearInstallation, LinearStateStore
 from nanobot.config.loader import load_config, save_config
-from nanobot.config.schema import Config
+from nanobot.config.schema import LINEAR_MCP_URL, Config
 from nanobot.webui.mcp_presets_api import (
     McpPresetError,
     custom_mcp_action,
@@ -103,6 +109,113 @@ def test_mcp_presets_payload_lists_supported_cards(tmp_path, monkeypatch: pytest
     assert manifest["install"]["strategy"] == "config"
     assert manifest["remove"]["verification"] == ["config_absent"]
     assert manifest["trust"]["review_status"] == "builtin_preset"
+
+
+@pytest.mark.asyncio
+async def test_linear_mcp_can_switch_to_a_channel_workspace_and_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _use_config(tmp_path, monkeypatch)
+    config = load_config()
+    config.channels.linear = {"clientId": "my-app", "clientSecret": "my-app-secret"}
+    save_config(config)
+    state = LinearStateStore()
+    for workspace in ("one", "two", "other-app"):
+        state.save_installation(LinearInstallation(
+            organization_id=workspace,
+            organization_name=workspace.title(),
+            oauth_client_id="different-app" if workspace == "other-app" else "my-app",
+            app_user_id=f"actor-{workspace}",
+            access_token=f"channel-token-{workspace}",
+            refresh_token=f"channel-refresh-{workspace}",
+            expires_at=time.time() + 3600,
+            scope=LINEAR_SCOPES,
+        ))
+
+    def linear_row(payload):
+        return next(row for row in payload["presets"] if row["name"] == "linear")
+
+    _, standalone, _ = ensure_mcp_oauth_server({"name": ["linear"]})
+    assert standalone.auth == "oauth"
+    await MCPOAuthStorage("linear", LINEAR_MCP_URL).set_tokens(OAuthToken(access_token="personal-token"))
+    assert linear_row(mcp_presets_payload())["linear_channel"] == {
+        "workspace_id": None,
+        "workspaces": [
+            {"organization_id": "one", "organization_name": "One"},
+            {"organization_id": "two", "organization_name": "Two"},
+        ],
+    }
+
+    with pytest.raises(McpPresetError, match="Connect this workspace"):
+        mcp_presets_action("enable", {"name": ["linear"], "linear_workspace_id": ["other-app"]})
+    assert load_config().tools.mcp_servers["linear"].auth == "oauth"
+    assert mcp_oauth_has_credentials("linear", LINEAR_MCP_URL)
+
+    methods = []
+
+    def handle_mcp(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == LINEAR_MCP_URL
+        assert request.headers["authorization"] == "Bearer channel-token-two"
+        message = json.loads(request.content)
+        method = message["method"]
+        methods.append(method)
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "Linear", "version": "1"},
+            }
+        elif method == "tools/list":
+            result = {"tools": [{"name": "list_issues", "inputSchema": {"type": "object"}}]}
+        elif method == "resources/list":
+            result = {"resources": []}
+        elif method == "prompts/list":
+            result = {"prompts": []}
+        elif method == "ping":
+            result = {}
+        else:
+            assert method == "tools/call"
+            result = {"content": [{"type": "text", "text": "Issues in workspace two"}]}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": result})
+
+    async def reachable(*_args, **_kwargs) -> bool:
+        return True
+
+    monkeypatch.setattr(mcp, "validate_url_target", lambda *_args, **_kwargs: (True, ""))
+    monkeypatch.setattr(mcp, "_probe_http_url", reachable)
+    monkeypatch.setattr(mcp, "_pinned_transport_kwargs", lambda _proxy: {"transport": httpx.MockTransport(handle_mcp)})
+    registry = ToolRegistry()
+    provider = mcp.MCPProvider.from_config(load_config(), registry)
+    link_query = {"name": ["linear"], "linear_workspace_id": ["two"]}
+    try:
+        linked = await mcp_presets_settings_action(
+            "enable", link_query,
+            reload_mcp=provider.reload, mcp_runtime_snapshot=provider.runtime_snapshot,
+        )
+        row = linear_row(linked)
+        assert row["linear_channel"]["workspace_id"] == "two"
+        assert row["runtime_status"] == "connected"
+        assert not linked["requires_restart"]
+        assert not mcp_oauth_has_credentials("linear", LINEAR_MCP_URL)
+        assert "channel-token" not in json.dumps(linked)
+        assert "channel-token" not in (tmp_path / "config.json").read_text(encoding="utf-8")
+        tool = registry.get("mcp_linear_list_issues")
+        assert isinstance(tool, mcp.MCPToolWrapper)
+        assert await asyncio.wait_for(tool.execute(), timeout=5) == "Issues in workspace two"
+        assert {"initialize", "tools/list", "tools/call"} <= set(methods)
+
+        removed = await mcp_presets_settings_action("remove", {"name": ["linear"]}, reload_mcp=provider.reload)
+        assert not linear_row(removed)["installed"]
+        assert state.installation("two") is not None
+        await mcp_presets_settings_action("enable", link_query, reload_mcp=provider.reload)
+        assert state.delete_installation("two")
+        row = linear_row(mcp_presets_payload(runtime_snapshot=provider.runtime_snapshot()))
+        assert row["status"] == "linear_channel_required"
+        assert not row["configured"]
+    finally:
+        await provider.aclose()
 
 
 def test_agent_plugin_reuses_mcp_catalog_and_runtime_action(

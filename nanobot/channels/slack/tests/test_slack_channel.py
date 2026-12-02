@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,17 +14,23 @@ try:
 except ImportError:
     pytest.skip("Slack dependencies not installed (slack-sdk)", allow_module_level=True)
 
+from slack_sdk.errors import SlackApiError
+
 from nanobot.bus.events import OutboundMessage
-from nanobot.bus.outbound_events import ProgressEvent, outbound_message_for_event
+from nanobot.bus.outbound_events import ProgressEvent
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import RuntimeEventPublisher
 from nanobot.channels.manager import ChannelManager
 from nanobot.channels.slack.runtime import SLACK_MAX_MESSAGE_LEN, SlackChannel, SlackConfig
 from nanobot.config.network import NetworkConfig
+from nanobot.config.schema import Config
 
 
 class _FakeAsyncWebClient:
     def __init__(self) -> None:
         self.chat_post_calls: list[dict[str, object | None]] = []
+        self.chat_update_calls: list[dict[str, object | None]] = []
+        self.reject_block_type: str | None = None
         self.file_upload_calls: list[dict[str, object | None]] = []
         self.reactions_add_calls: list[dict[str, object | None]] = []
         self.reactions_remove_calls: list[dict[str, object | None]] = []
@@ -43,7 +50,9 @@ class _FakeAsyncWebClient:
         text: str,
         thread_ts: str | None = None,
         blocks: list[dict[str, object]] | None = None,
-    ) -> None:
+    ) -> dict[str, str]:
+        if blocks and any(block["type"] == self.reject_block_type for block in blocks):
+            raise SlackApiError("Slack rejected the blocks", {"error": "invalid_blocks"})
         call: dict[str, object | None] = {
             "channel": channel,
             "text": text,
@@ -52,6 +61,18 @@ class _FakeAsyncWebClient:
         if blocks is not None:
             call["blocks"] = blocks
         self.chat_post_calls.append(call)
+        return {"ts": f"1700000001.{len(self.chat_post_calls):06d}"}
+
+    async def chat_update(
+        self,
+        *,
+        channel: str,
+        ts: str,
+        text: str,
+        blocks: list[dict[str, object]] | None = None,
+    ) -> dict[str, str]:
+        self.chat_update_calls.append({"channel": channel, "ts": ts, "text": text, "blocks": blocks})
+        return {"ts": ts}
 
     async def files_upload_v2(
         self,
@@ -142,31 +163,106 @@ async def test_send_uses_thread_for_channel_messages() -> None:
     assert fake_web.file_upload_calls[0]["thread_ts"] == "1700000000.000100"
 
 
-@pytest.mark.asyncio
-async def test_structured_tool_start_sends_text_in_thread() -> None:
-    channel = SlackChannel(SlackConfig(enabled=True), MessageBus())
-    fake_web = _FakeAsyncWebClient()
-    channel._web_client = fake_web
-    channel.tool_hint_max_length = 20
-    msg = outbound_message_for_event(
-        channel="slack",
-        chat_id="C123",
-        event=ProgressEvent(tool_hint=True, tool_events=[{
-            "phase": "start", "call_id": "call-1", "name": "web_search",
-            "arguments": {"query": "abcdefghijklmnopqrstuvwxyz"},
-        }]),
-        metadata={"slack": {"thread_ts": "1700000000.000100", "channel_type": "channel"}},
+@pytest.mark.parametrize(
+    "chat_id, thread_ts, show_tools, reject_cards",
+    [
+        ("C123", "1700000000.000100", True, False),
+        ("D123", None, True, False),
+        ("C123", "1700000000.000100", False, False),
+        ("D123", None, True, True),
+    ],
+)
+async def test_slack_tool_cards_follow_the_turn_and_visibility_setting(
+    monkeypatch, tmp_path, chat_id: str, thread_ts: str | None, show_tools: bool, reject_cards: bool,
+) -> None:
+    bus = MessageBus()
+    manager = ChannelManager(
+        Config.model_validate({"channels": {"websocket": {"enabled": False}}}),
+        bus, config_path=tmp_path / "config.json",
     )
+    channel = manager._build_channel(SlackChannel, {
+        "enabled": True, "botToken": "xoxb-test", "appToken": "xapp-test",
+        "sendProgress": not show_tools, "sendToolHints": show_tools,
+    })
+    manager.channels["slack"] = channel
+    fake_web = _FakeAsyncWebClient()
+    if reject_cards:
+        fake_web.reject_block_type = "task_card"
+    connected = asyncio.Event()
+    delivered = asyncio.Event()
+    final_answer = "Ready"
+    original_post = fake_web.chat_postMessage
 
-    await ChannelManager._send_once(channel, channel.prepare_tool_events(msg))
+    async def post(**kwargs):
+        response = await original_post(**kwargs)
+        if kwargs["text"] == final_answer:
+            delivered.set()
+        return response
 
-    assert fake_web.chat_post_calls == [{
-        "channel": "C123",
-        "text": 'search "abcdefghijklmnopqrs…"',
-        "thread_ts": "1700000000.000100",
-    }]
-    assert msg.content == ""
-    assert msg.event.content == ""
+    fake_web.auth_test = AsyncMock(return_value={"user_id": "U42"})
+    fake_web.chat_postMessage = post
+    monkeypatch.setattr("nanobot.channels.slack.runtime.AsyncWebClient", lambda **_: fake_web)
+    monkeypatch.setattr("nanobot.channels.slack.runtime.SocketModeClient", lambda **_: SimpleNamespace(
+        socket_mode_request_listeners=[], connect=AsyncMock(side_effect=connected.set), close=AsyncMock(),
+    ))
+    metadata = {"slack": {
+        "thread_ts": thread_ts,
+        "event": {"channel": chat_id, "ts": "1700000000.000200"},
+    }}
+    manager_task = asyncio.create_task(manager.start_all())
+    try:
+        await asyncio.wait_for(connected.wait(), timeout=2)
+        for event in (
+            ProgressEvent(content="Thinking"),
+            ProgressEvent(tool_hint=True, tool_events=[
+                {"phase": "start", "call_id": "search", "name": "web_search", "arguments": {"query": "private"}},
+                {"phase": "start", "call_id": "read", "name": "read_file"},
+            ]),
+            ProgressEvent(tool_events=[
+                {"phase": "end", "call_id": "search", "name": "web_search", "result": "private"},
+                {"phase": "error", "call_id": "read", "name": "read_file", "error": "private"},
+            ]),
+            ProgressEvent(tool_hint=True, tool_events=[
+                {"phase": "start", "call_id": "fetch", "name": "web_fetch"},
+            ]),
+        ):
+            await bus.publish_event(event, channel="slack", chat_id=chat_id, metadata=metadata)
+        await RuntimeEventPublisher(bus).turn_completed(
+            channel="slack", chat_id=chat_id, session_key=f"slack:{chat_id}",
+            metadata=metadata, outcome="cancelled",
+        )
+        await bus.publish_outbound(OutboundMessage(channel="slack", chat_id=chat_id, content=final_answer))
+        await asyncio.wait_for(delivered.wait(), timeout=2)
+    finally:
+        await manager.stop_all()
+        await manager_task
+
+    first, final = fake_web.chat_post_calls
+    assert final["text"] == final_answer
+    assert first["thread_ts"] == thread_ts
+    if not show_tools:
+        assert first["text"] == "Thinking"
+        assert not fake_web.chat_update_calls
+        return
+
+    assert first["text"] == "In progress: web_search\nIn progress: read_file"
+    assert [call["text"] for call in fake_web.chat_update_calls] == [
+        "Complete: web_search\nError: read_file",
+        "Complete: web_search\nError: read_file\nIn progress: web_fetch",
+        "Complete: web_search\nError: read_file\nError: web_fetch",
+    ]
+    assert all(call["ts"] == "1700000001.000001" for call in fake_web.chat_update_calls)
+    if reject_cards:
+        assert "blocks" not in first
+        assert all(call["blocks"] is None for call in fake_web.chat_update_calls)
+        return
+
+    assert first["blocks"] == [
+        {"type": "task_card", "task_id": "search", "title": "web_search", "status": "in_progress"},
+        {"type": "task_card", "task_id": "read", "title": "read_file", "status": "in_progress"},
+    ]
+    last_cards = fake_web.chat_update_calls[-1]["blocks"]
+    assert [card["status"] for card in last_cards] == ["complete", "error", "error"]
 
 
 @pytest.mark.asyncio
@@ -239,16 +335,17 @@ async def test_send_splits_long_messages() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_renders_buttons_on_last_message_chunk() -> None:
+async def test_send_renders_native_markdown_with_buttons_and_accessible_text() -> None:
     channel = SlackChannel(SlackConfig(enabled=True), MessageBus())
     fake_web = _FakeAsyncWebClient()
     channel._web_client = fake_web
 
+    markdown = "# Choose one\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\n```py\nprint(1)\n```"
     await channel.send(
         OutboundMessage(
             channel="slack",
             chat_id="C123",
-            content="Choose one",
+            content=markdown,
             buttons=[["Yes", "No"]],
         )
     )
@@ -256,6 +353,9 @@ async def test_send_renders_buttons_on_last_message_chunk() -> None:
     assert len(fake_web.chat_post_calls) == 1
     blocks = fake_web.chat_post_calls[0]["blocks"]
     assert isinstance(blocks, list)
+    assert blocks[0] == {"type": "markdown", "text": markdown}
+    assert "Choose one" in fake_web.chat_post_calls[0]["text"]
+    assert "print(1)" in fake_web.chat_post_calls[0]["text"]
     assert blocks[-1] == {
         "type": "actions",
         "elements": [
@@ -276,9 +376,10 @@ async def test_send_renders_buttons_on_last_message_chunk() -> None:
 
 
 @pytest.mark.asyncio
-async def test_send_with_buttons_keeps_text_beyond_section_limit() -> None:
+async def test_rejected_markdown_falls_back_to_sections_and_keeps_buttons_and_full_text() -> None:
     channel = SlackChannel(SlackConfig(enabled=True), MessageBus())
     fake_web = _FakeAsyncWebClient()
+    fake_web.reject_block_type = "markdown"
     channel._web_client = fake_web
     lines = [f"line {i:04d} " + "x" * 40 for i in range(200)]
 
@@ -347,9 +448,8 @@ async def test_send_resolves_channel_name_to_channel_id() -> None:
         )
     )
 
-    assert fake_web.chat_post_calls == [
-        {"channel": "C999", "text": "hello", "thread_ts": None}
-    ]
+    [message] = fake_web.chat_post_calls
+    assert (message["channel"], message["text"], message["thread_ts"]) == ("C999", "hello", None)
     assert len(fake_web.conversations_list_calls) == 1
 
 
@@ -381,9 +481,8 @@ async def test_send_resolves_user_handle_to_dm_channel() -> None:
     )
 
     assert fake_web.conversations_open_calls == [{"users": "U234"}]
-    assert fake_web.chat_post_calls == [
-        {"channel": "D234", "text": "hello", "thread_ts": None}
-    ]
+    [message] = fake_web.chat_post_calls
+    assert (message["channel"], message["text"], message["thread_ts"]) == ("D234", "hello", None)
 
 
 @pytest.mark.asyncio
@@ -412,9 +511,8 @@ async def test_send_updates_reaction_on_origin_channel_for_cross_channel_send() 
         )
     )
 
-    assert fake_web.chat_post_calls == [
-        {"channel": "C999", "text": "done", "thread_ts": None}
-    ]
+    [message] = fake_web.chat_post_calls
+    assert (message["channel"], message["text"], message["thread_ts"]) == ("C999", "done", None)
     assert fake_web.reactions_remove_calls == [
         {"channel": "D_ORIGIN", "name": "eyes", "timestamp": "1700000000.000100"}
     ]
@@ -450,9 +548,8 @@ async def test_send_does_not_reuse_origin_thread_ts_for_cross_channel_send() -> 
         )
     )
 
-    assert fake_web.chat_post_calls == [
-        {"channel": "C999", "text": "done", "thread_ts": None}
-    ]
+    [message] = fake_web.chat_post_calls
+    assert (message["channel"], message["text"], message["thread_ts"]) == ("C999", "done", None)
 
 
 @pytest.mark.asyncio

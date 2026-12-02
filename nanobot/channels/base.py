@@ -160,6 +160,10 @@ class BaseChannel(ABC):
             ))
         return msg
 
+    def allows_progress(self, event: ProgressEvent) -> bool:
+        """Apply the channel's visibility settings to an outbound progress event."""
+        return self.send_tool_hints if event.tool_hint else self.send_progress
+
     @property
     def has_pending_delivery(self) -> bool:
         """Whether delivery outlives an awaited ``send``/streaming call.

@@ -279,8 +279,8 @@ class TestDispatchOutboundWithCoalescing:
 class TestProgressFiltering:
 
     def test_progress_visibility_uses_global_defaults(self, manager):
-        assert manager._should_send_progress("mock", tool_hint=False) is True
-        assert manager._should_send_progress("mock", tool_hint=True) is True
+        assert manager._should_send_progress("mock", ProgressEvent()) is True
+        assert manager._should_send_progress("mock", ProgressEvent(tool_hint=True)) is True
 
     def test_progress_visibility_uses_channel_overrides(self, manager, bus):
         manager.channels["mock"] = manager._build_channel(
@@ -288,8 +288,8 @@ class TestProgressFiltering:
             {"sendProgress": False, "sendToolHints": False},
         )
 
-        assert manager._should_send_progress("mock", tool_hint=False) is False
-        assert manager._should_send_progress("mock", tool_hint=True) is False
+        assert manager._should_send_progress("mock", ProgressEvent()) is False
+        assert manager._should_send_progress("mock", ProgressEvent(tool_hint=True)) is False
 
     def test_channel_config_defaults_do_not_override_global_policy(self, bus):
         manager = ChannelManager.__new__(ChannelManager)
@@ -322,8 +322,8 @@ class TestProgressFiltering:
         assert opted_in.send_tool_hints is True
 
     def test_progress_visibility_returns_false_for_missing_channel(self, manager):
-        assert manager._should_send_progress("nonexistent", tool_hint=False) is False
-        assert manager._should_send_progress("nonexistent", tool_hint=True) is False
+        assert manager._should_send_progress("nonexistent", ProgressEvent()) is False
+        assert manager._should_send_progress("nonexistent", ProgressEvent(tool_hint=True)) is False
 
     def test_resolve_bool_override_dict(self, manager):
         assert manager._resolve_bool_override({}, "send_progress", True) is True

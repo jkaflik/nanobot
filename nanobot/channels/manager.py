@@ -379,12 +379,12 @@ class ChannelManager:
                     name,
                 )
 
-    def _should_send_progress(self, channel_name: str, *, tool_hint: bool = False) -> bool:
+    def _should_send_progress(self, channel_name: str, event: ProgressEvent) -> bool:
         ch = self.channels.get(channel_name)
         if ch is None:
             logger.debug("Progress check for unknown channel: {}", channel_name)
             return False
-        return ch.send_tool_hints if tool_hint else ch.send_progress
+        return ch.allows_progress(event)
 
     def _resolve_bool_override(self, section: Any, key: str, default: bool) -> bool:
         if isinstance(section, dict):
@@ -957,15 +957,8 @@ class ChannelManager:
                         await self._queue_outbound(channel, msg)
                     continue
 
-                if progress_event:
-                    if progress_event.tool_hint and not self._should_send_progress(
-                        msg.channel, tool_hint=True,
-                    ):
-                        continue
-                    if not progress_event.tool_hint and not self._should_send_progress(
-                        msg.channel, tool_hint=False,
-                    ):
-                        continue
+                if progress_event and not self._should_send_progress(msg.channel, progress_event):
+                    continue
 
                 if isinstance(event, RetryWaitEvent):
                     continue

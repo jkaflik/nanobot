@@ -1,10 +1,15 @@
 import asyncio
 import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from html import escape
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, TypedDict, cast
+from uuid import uuid4
 
 import httpx
 from pydantic import Field
+from slack_sdk.errors import SlackApiError
 from slack_sdk.socket_mode.aiohttp import SocketModeClient
 from slack_sdk.socket_mode.async_client import AsyncBaseSocketModeClient
 from slack_sdk.socket_mode.request import SocketModeRequest
@@ -16,6 +21,7 @@ from nanobot.bus.delivery import ChannelNotReadyError
 from nanobot.bus.events import OutboundMessage
 from nanobot.bus.outbound_events import ProgressEvent
 from nanobot.bus.queue import MessageBus
+from nanobot.bus.runtime_events import TurnCompleted
 from nanobot.channels.base import BaseChannel
 from nanobot.config.network import NetworkConfig
 from nanobot.config.paths import get_media_dir
@@ -43,6 +49,7 @@ class _SlackWebAPI(Protocol):
 
     async def auth_test(self, **kwargs: Any) -> Any: ...
     async def chat_postMessage(self, **kwargs: Any) -> Any: ...  # noqa: N802
+    async def chat_update(self, **kwargs: Any) -> Any: ...
     async def conversations_list(self, **kwargs: Any) -> Any: ...
     async def conversations_open(self, **kwargs: Any) -> Any: ...
     async def conversations_replies(self, **kwargs: Any) -> Any: ...
@@ -86,12 +93,42 @@ class SlackConfig(Base):
 
 SLACK_MAX_MESSAGE_LEN = 39_000  # Slack API allows ~40k; leave margin
 SLACK_SECTION_TEXT_MAX_LEN = 3_000  # Block Kit section text limit
+SLACK_MARKDOWN_MAX_LEN = 12_000
+SLACK_BLOCK_LIMIT = 50
+_BLOCK_ERRORS = {"invalid_blocks", "invalid_blocks_format", "msg_blocks_too_long", "msg_blocks_too_many"}
+_TaskStatus = Literal["in_progress", "complete", "error"]
+_TOOL_PHASES: dict[str, _TaskStatus] = {
+    "start": "in_progress", "end": "complete", "error": "error",
+}
+_STATUS_TEXT: dict[_TaskStatus, str] = {
+    "in_progress": "In progress", "complete": "Complete", "error": "Error",
+}
 SLACK_DOWNLOAD_TIMEOUT = 30.0
 # Abort Socket Mode WSS handshake after this many seconds. REST auth_test can still
 # succeed while WSS blocks (firewall / region). slack-sdk does not apply HTTP(S)_PROXY
 # to websockets.connect — see slack_sdk.socket_mode.websockets.SocketModeClient.connect.
 SLACK_SOCKET_CONNECT_TIMEOUT_S = 45.0
 _HTML_DOWNLOAD_PREFIXES = (b"<!doctype html", b"<html")
+
+
+class _TaskCard(TypedDict):
+    type: Literal["task_card"]
+    task_id: str
+    title: str
+    status: _TaskStatus
+
+
+@dataclass(frozen=True)
+class _ToolProgressMessage:
+    ts: str
+    cards: dict[str, _TaskCard]
+    use_blocks: bool
+
+
+def _slack_rejected_blocks(error: SlackApiError) -> bool:
+    response: Any = error.response
+    code = response.get("error")
+    return isinstance(code, str) and code in _BLOCK_ERRORS
 
 
 async def _validate_slack_download_request(request: httpx.Request) -> None:
@@ -129,6 +166,8 @@ class SlackChannel(BaseChannel):
         self._bot_user_id: str | None = None
         self._target_cache: dict[str, str] = {}
         self._thread_context_attempted: set[str] = set()
+        self._tool_progress: dict[tuple[str, str], _ToolProgressMessage] = {}
+        self._unsubscribe_turn_completed: Callable[[], None] | None = None
 
     def _require_web_api(self) -> _SlackWebAPI:
         if self._web_client is None:
@@ -157,6 +196,8 @@ class SlackChannel(BaseChannel):
         )
 
         self._socket_client.socket_mode_request_listeners.append(self._on_socket_request)
+        if self.send_tool_hints:
+            self._unsubscribe_turn_completed = self.bus.subscribe(self._queue_turn_completion, TurnCompleted)
 
         try:
             web_api = self._require_web_api()
@@ -191,12 +232,34 @@ class SlackChannel(BaseChannel):
     async def stop(self) -> None:
         """Stop the Slack client."""
         self._running = False
+        if self._unsubscribe_turn_completed is not None:
+            self._unsubscribe_turn_completed()
+            self._unsubscribe_turn_completed = None
+        self._tool_progress.clear()
         if self._socket_client:
             try:
                 await self._socket_client.close()
             except Exception as e:
                 self.logger.warning("socket close failed: {}", e)
             self._socket_client = None
+
+    def allows_progress(self, event: ProgressEvent) -> bool:
+        # A visible card needs terminal updates even with general progress disabled.
+        if event.tool_events:
+            return self.send_tool_hints
+        return super().allows_progress(event)
+
+    def prepare_tool_events(self, msg: OutboundMessage) -> OutboundMessage:
+        return msg
+
+    async def _queue_turn_completion(self, event: TurnCompleted) -> None:
+        # Agent lifecycle subscribers only enqueue. Keep cleanup ordered after
+        # the tool events already queued for the same Slack conversation.
+        context = event.context
+        if context.channel == self.name:
+            await self.bus.publish_event(
+                event, channel=context.channel, chat_id=context.chat_id, metadata=context.metadata,
+            )
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through Slack."""
@@ -209,48 +272,30 @@ class SlackChannel(BaseChannel):
         try:
             web_api = self._require_web_api()
             target_chat_id = await self._resolve_target_chat_id(msg.chat_id)
-            raw_slack_meta: Any = msg.metadata.get("slack", {}) if msg.metadata else {}
-            slack_meta: dict[str, Any] = (
-                cast(dict[str, Any], raw_slack_meta)
-                if isinstance(raw_slack_meta, dict)
-                else {}
-            )
+            slack_meta = _as_json_object(msg.metadata.get("slack")) or {}
             thread_ts = slack_meta.get("thread_ts")
-            event_meta = cast(dict[str, Any], slack_meta.get("event", {}) or {})
+            event_meta = _as_json_object(slack_meta.get("event")) or {}
             origin_chat_id = str(event_meta.get("channel") or msg.chat_id)
             # Reply in the same thread the inbound message belongs to (works
             # for both real channel threads and DM threads). When the agent
             # is forwarding to a different channel, drop thread_ts because it
             # only makes sense within the originating conversation.
-            thread_ts_param = thread_ts if thread_ts and target_chat_id == origin_chat_id else None
+            thread_ts_param = (
+                thread_ts
+                if isinstance(thread_ts, str) and thread_ts and target_chat_id == origin_chat_id
+                else None
+            )
 
-            is_progress = isinstance(msg.event, ProgressEvent)
-            if is_progress and not msg.content:
-                pass  # skip empty progress messages (e.g. tool-event-only updates)
-            elif msg.content or not (msg.media or []):
-                mrkdwn = self._to_mrkdwn(msg.content) if msg.content else " "
-                raw_buttons = getattr(msg, "buttons", None)
-                buttons: list[list[str]] = (
-                    cast(list[list[str]], raw_buttons)
-                    if isinstance(raw_buttons, list)
-                    and all(
-                        isinstance(row, list)
-                        and all(
-                            isinstance(label, str)
-                            for label in cast(list[object], row)
-                        )
-                        for row in cast(list[object], raw_buttons)
-                    )
-                    else []
-                )
-                chunks = split_message(mrkdwn, SLACK_MAX_MESSAGE_LEN)
-                for index, chunk in enumerate(chunks):
-                    kwargs: dict[str, Any] = dict(
-                        channel=target_chat_id, text=chunk, thread_ts=thread_ts_param,
-                    )
-                    if buttons and index == len(chunks) - 1:
-                        kwargs["blocks"] = self._build_button_blocks(chunk, buttons)
-                    await web_api.chat_postMessage(**kwargs)
+            event = msg.event
+            is_progress = isinstance(event, ProgressEvent)
+            if isinstance(event, TurnCompleted) or (isinstance(event, ProgressEvent) and event.tool_events):
+                request_id = slack_meta.get("request_id") or event_meta.get("ts")
+                if isinstance(request_id, str) and request_id and self.send_tool_hints:
+                    await self._send_tool_progress(web_api, (target_chat_id, request_id), thread_ts_param, event)
+                return
+
+            if msg.content or (not is_progress and not msg.media):
+                await self._send_text(web_api, target_chat_id, thread_ts_param, msg)
 
             for media_path in msg.media or []:
                 try:
@@ -263,20 +308,95 @@ class SlackChannel(BaseChannel):
                     self.logger.exception("Failed to upload file {}", media_path)
 
             if not is_progress:
-                raw_event = slack_meta.get("event", {})
-                event = (
-                    cast(dict[str, Any], raw_event)
-                    if isinstance(raw_event, dict)
-                    else {}
-                )
-                await self._update_react_emoji(
-                    origin_chat_id,
-                    cast(str | None, event.get("ts")),
-                )
+                ts = event_meta.get("ts")
+                await self._update_react_emoji(origin_chat_id, ts if isinstance(ts, str) else None)
 
         except Exception:
             self.logger.exception("Error sending message")
             raise
+
+    async def _send_text(
+        self, web_api: _SlackWebAPI, chat_id: str, thread_ts: str | None, msg: OutboundMessage,
+    ) -> None:
+        # Slack renders these blocks in place of text, which remains available
+        # for notifications and screen readers.
+        mrkdwn = self._to_mrkdwn(msg.content) if msg.content else " "
+        actions = self._build_action_blocks(msg.buttons)
+        if msg.event is None and msg.content.strip() and len(msg.content) <= SLACK_MARKDOWN_MAX_LEN:
+            try:
+                await web_api.chat_postMessage(
+                    channel=chat_id, thread_ts=thread_ts, text=mrkdwn or " ",
+                    blocks=[{"type": "markdown", "text": msg.content}, *actions],
+                )
+                return
+            except SlackApiError as error:
+                if not _slack_rejected_blocks(error):
+                    raise
+                self.logger.debug("Slack rejected Markdown blocks; using mrkdwn")
+
+        chunks = split_message(mrkdwn, SLACK_MAX_MESSAGE_LEN)
+        for index, chunk in enumerate(chunks):
+            kwargs: dict[str, Any] = dict(channel=chat_id, text=chunk, thread_ts=thread_ts)
+            if actions and index == len(chunks) - 1:
+                kwargs["blocks"] = [
+                    {"type": "section", "text": {"type": "mrkdwn", "text": part}}
+                    for part in split_message(chunk, SLACK_SECTION_TEXT_MAX_LEN)
+                ] + actions
+            await web_api.chat_postMessage(**kwargs)
+
+    async def _send_tool_progress(
+        self,
+        web_api: _SlackWebAPI,
+        key: tuple[str, str],
+        thread_ts: str | None,
+        event: ProgressEvent | TurnCompleted,
+    ) -> None:
+        chat_id, _ = key
+        message = self._tool_progress.get(key)
+        cards = dict(message.cards) if message else {}
+        if isinstance(event, TurnCompleted):
+            for call_id, card in cards.items():
+                if card["status"] == "in_progress":
+                    cards[call_id] = {**card, "status": "error"}
+        else:
+            for tool in event.tool_events or ():
+                call_id, title, phase = tool.get("call_id"), tool.get("name"), tool.get("phase")
+                if not isinstance(call_id, str) or not call_id or not isinstance(title, str) or not title:
+                    continue
+                if not isinstance(phase, str) or (status := _TOOL_PHASES.get(phase)) is None:
+                    continue
+                cards[call_id] = {"type": "task_card", "task_id": call_id, "title": title[:60], "status": status}
+            # Keep the most recent calls visible within Slack's per-message limit.
+            if len(cards) > SLACK_BLOCK_LIMIT:
+                cards = dict(list(cards.items())[-SLACK_BLOCK_LIMIT:])
+
+        if cards and (message is None or cards != message.cards):
+            # Bound each escaped title so chat.update's 4,000-character text
+            # limit still fits an accessible summary of all 50 cards.
+            text = "\n".join(
+                f"{_STATUS_TEXT[card['status']]}: {escape(card['title'], quote=False)[:64]}"
+                for card in cards.values()
+            )
+            write = web_api.chat_update if message else web_api.chat_postMessage
+            kwargs = {"ts": message.ts} if message else {"thread_ts": thread_ts}
+            use_blocks = message.use_blocks if message else True
+            try:
+                response = await write(
+                    channel=chat_id, text=text, blocks=list(cards.values()) if use_blocks else None, **kwargs,
+                )
+            except SlackApiError as error:
+                if not use_blocks or not _slack_rejected_blocks(error):
+                    raise
+                self.logger.debug("Slack rejected task cards; using a text status summary")
+                response = await write(channel=chat_id, text=text, **kwargs)
+                use_blocks = False
+            if not isinstance(event, TurnCompleted):
+                ts = message.ts if message else response.get("ts")
+                if isinstance(ts, str) and ts:
+                    self._tool_progress[key] = _ToolProgressMessage(ts, cards, use_blocks)
+
+        if isinstance(event, TurnCompleted):
+            self._tool_progress.pop(key, None)
 
     async def _resolve_target_chat_id(self, target: str) -> str:
         if not self._web_client:
@@ -647,7 +767,11 @@ class SlackChannel(BaseChannel):
                 sender_id=sender_id,
                 chat_id=chat_id,
                 content=value,
-                metadata={"slack": {"thread_ts": thread_ts, "channel_type": channel_type}},
+                metadata={
+                    "slack": {
+                        "thread_ts": thread_ts, "channel_type": channel_type, "request_id": uuid4().hex,
+                    },
+                },
                 session_key=session_key,
             )
         except Exception:
@@ -717,15 +841,8 @@ class SlackChannel(BaseChannel):
         return lines
 
     @staticmethod
-    def _build_button_blocks(text: str, buttons: list[list[str]]) -> list[dict[str, Any]]:
-        """Build Slack Block Kit blocks with action buttons."""
-        # Slack renders ``blocks`` instead of ``text`` and caps each section's
-        # text at 3000 chars, so split the chunk across sections rather than
-        # dropping everything past the first 3000 chars.
-        blocks: list[dict[str, Any]] = [
-            {"type": "section", "text": {"type": "mrkdwn", "text": part}}
-            for part in split_message(text, SLACK_SECTION_TEXT_MAX_LEN)
-        ]
+    def _build_action_blocks(buttons: list[list[str]]) -> list[dict[str, Any]]:
+        """Build the action block shared by native and fallback messages."""
         elements: list[dict[str, Any]] = []
         for row in buttons:
             for label in row:
@@ -735,9 +852,7 @@ class SlackChannel(BaseChannel):
                     "value": label[:75],
                     "action_id": f"btn_{label[:50]}",
                 })
-        if elements:
-            blocks.append({"type": "actions", "elements": elements[:25]})
-        return blocks
+        return [{"type": "actions", "elements": elements[:25]}] if elements else []
 
     async def _update_react_emoji(self, chat_id: str, ts: str | None) -> None:
         if not self._web_client or not ts:

@@ -12,9 +12,14 @@ from loguru import logger
 from nanobot.agent.tools.base import Tool, ToolResult, tool_parameters
 from nanobot.agent.tools.context import ToolContext, current_request_context
 from nanobot.agent.tools.path_utils import resolve_workspace_path
-from nanobot.agent.tools.schema import ArraySchema, StringSchema, tool_parameters_schema
+from nanobot.agent.tools.schema import (
+    ArraySchema,
+    BooleanSchema,
+    StringSchema,
+    tool_parameters_schema,
+)
 from nanobot.bus.delivery import DeliveryRequest
-from nanobot.bus.events import OutboundMessage
+from nanobot.bus.events import OUTBOUND_META_WAIT_FOR_REPLY, OutboundMessage
 from nanobot.config.paths import get_workspace_path
 from nanobot.security.workspace_access import current_tool_workspace
 
@@ -65,6 +70,10 @@ def capture_message_reply(
         buttons=ArraySchema(
             ArraySchema(StringSchema("Button label")),
             description="Optional: inline keyboard buttons as list of rows, each row is list of button labels.",
+        ),
+        wait_for_reply=BooleanSchema(
+            description="In the current Slack conversation, set this when this message asks a question "
+            "that the user must answer before work can continue. End the turn after sending it.",
         ),
         required=["content"],
     )
@@ -154,6 +163,7 @@ class MessageTool(Tool):
         message_id: str | None = None,
         media: list[str] | None = None,
         buttons: Any = None,
+        wait_for_reply: bool = False,
         **kwargs: Any,
     ) -> str:
         from nanobot.utils.helpers import strip_think
@@ -209,6 +219,8 @@ class MessageTool(Tool):
         # conversation via their Reply API, which would route the message
         # to the wrong chat entirely.
         same_target = channel == default_channel and chat_id == default_chat_id
+        if wait_for_reply and (not same_target or channel != "slack" or not content.strip()):
+            return ToolResult.error("wait_for_reply requires a question in the current Slack conversation")
         if same_target:
             message_id = message_id or default_message_id
         else:
@@ -227,6 +239,8 @@ class MessageTool(Tool):
                 return ToolResult.error(f"Error: media path is not allowed: {str(e)}")
 
         metadata = dict(default_metadata) if same_target else {}
+        if wait_for_reply:
+            metadata[OUTBOUND_META_WAIT_FOR_REPLY] = True
         receipt = _CURRENT_REPLY.get()
         if receipt is not None and receipt.target == (channel, chat_id):
             metadata["response_input_ids"] = list(receipt.input_ids)

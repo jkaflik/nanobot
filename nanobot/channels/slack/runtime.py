@@ -1,10 +1,8 @@
 import asyncio
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
-from html import escape
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypedDict, cast
+from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
 
 import httpx
@@ -18,15 +16,26 @@ from slack_sdk.web.async_client import AsyncWebClient
 from slackify_markdown import slackify_markdown  # pyright: ignore[reportMissingTypeStubs]
 
 from nanobot.bus.delivery import ChannelNotReadyError
-from nanobot.bus.events import OutboundMessage
-from nanobot.bus.outbound_events import ProgressEvent
+from nanobot.bus.events import (
+    OUTBOUND_META_TURN_RESPONSE,
+    OUTBOUND_META_WAIT_FOR_REPLY,
+    OutboundMessage,
+)
+from nanobot.bus.outbound_events import CommandResultEvent, ProgressEvent
 from nanobot.bus.queue import MessageBus
-from nanobot.bus.runtime_events import TurnCompleted
+from nanobot.bus.runtime_events import SessionTurnStarted, TurnCompleted, TurnRunStatusChanged
 from nanobot.channels.base import BaseChannel
+from nanobot.channels.slack.progress import (
+    COALESCE_PROGRESS_FOR,
+    SHOW_PROGRESS_AFTER,
+    ProgressFlush,
+    ProgressSummary,
+    SlackTurn,
+)
 from nanobot.config.network import NetworkConfig
 from nanobot.config.paths import get_media_dir
 from nanobot.config_base import Base
-from nanobot.events import ContextCompactionEvent
+from nanobot.events import ContextCompactionEvent, RetryStatusEvent
 from nanobot.pairing import is_approved
 from nanobot.security.network import (
     PinnedDNSAsyncTransport,
@@ -47,6 +56,7 @@ def _as_json_list(value: Any) -> list[Any] | None:
 class _SlackWebAPI(Protocol):
     """Subset of slack-sdk's dynamically typed Web API used by this channel."""
 
+    async def api_call(self, api_method: str, **kwargs: Any) -> Any: ...
     async def auth_test(self, **kwargs: Any) -> Any: ...
     async def chat_postMessage(self, **kwargs: Any) -> Any: ...  # noqa: N802
     async def chat_update(self, **kwargs: Any) -> Any: ...
@@ -94,15 +104,14 @@ class SlackConfig(Base):
 SLACK_MAX_MESSAGE_LEN = 39_000  # Slack API allows ~40k; leave margin
 SLACK_SECTION_TEXT_MAX_LEN = 3_000  # Block Kit section text limit
 SLACK_MARKDOWN_MAX_LEN = 12_000
-SLACK_BLOCK_LIMIT = 50
+SLACK_EDIT_TEXT_MAX_LEN = 4_000
 _BLOCK_ERRORS = {"invalid_blocks", "invalid_blocks_format", "msg_blocks_too_long", "msg_blocks_too_many"}
-_TaskStatus = Literal["in_progress", "complete", "error"]
-_TOOL_PHASES: dict[str, _TaskStatus] = {
-    "start": "in_progress", "end": "complete", "error": "error",
+_CANNOT_EDIT = {"block_mismatch", "cant_update_message", "edit_window_closed", "message_not_found"}
+_NATIVE_STATUS_UNAVAILABLE = {
+    "deprecated_endpoint", "feature_disabled", "method_deprecated", "missing_scope", "unknown_method",
 }
-_STATUS_TEXT: dict[_TaskStatus, str] = {
-    "in_progress": "In progress", "complete": "Complete", "error": "Error",
-}
+_RETRYABLE_STATUS_ERRORS = {"internal_error", "rate_limited", "ratelimited", "request_timeout", "service_unavailable"}
+_NATIVE_STOP_META = "_slack_native_stop"
 SLACK_DOWNLOAD_TIMEOUT = 30.0
 # Abort Socket Mode WSS handshake after this many seconds. REST auth_test can still
 # succeed while WSS blocks (firewall / region). slack-sdk does not apply HTTP(S)_PROXY
@@ -111,24 +120,10 @@ SLACK_SOCKET_CONNECT_TIMEOUT_S = 45.0
 _HTML_DOWNLOAD_PREFIXES = (b"<!doctype html", b"<html")
 
 
-class _TaskCard(TypedDict):
-    type: Literal["task_card"]
-    task_id: str
-    title: str
-    status: _TaskStatus
-
-
-@dataclass(frozen=True)
-class _ToolProgressMessage:
-    ts: str
-    cards: dict[str, _TaskCard]
-    use_blocks: bool
-
-
-def _slack_rejected_blocks(error: SlackApiError) -> bool:
+def _slack_error_code(error: SlackApiError) -> str:
     response: Any = error.response
     code = response.get("error")
-    return isinstance(code, str) and code in _BLOCK_ERRORS
+    return code if isinstance(code, str) else ""
 
 
 async def _validate_slack_download_request(request: httpx.Request) -> None:
@@ -166,8 +161,9 @@ class SlackChannel(BaseChannel):
         self._bot_user_id: str | None = None
         self._target_cache: dict[str, str] = {}
         self._thread_context_attempted: set[str] = set()
-        self._tool_progress: dict[tuple[str, str], _ToolProgressMessage] = {}
-        self._unsubscribe_turn_completed: Callable[[], None] | None = None
+        self._turns: dict[tuple[str, str], SlackTurn] = {}
+        self._turn_subscriptions: list[Callable[[], None]] = []
+        self._native_status_available = True
 
     def _require_web_api(self) -> _SlackWebAPI:
         if self._web_client is None:
@@ -196,8 +192,11 @@ class SlackChannel(BaseChannel):
         )
 
         self._socket_client.socket_mode_request_listeners.append(self._on_socket_request)
-        if self.send_tool_hints:
-            self._unsubscribe_turn_completed = self.bus.subscribe(self._queue_turn_completion, TurnCompleted)
+        self._turn_subscriptions = [
+            self.bus.subscribe(self._queue_turn_event, SessionTurnStarted),
+            self.bus.subscribe(self._queue_turn_event, TurnCompleted),
+            self.bus.subscribe(self._queue_turn_event, TurnRunStatusChanged),
+        ]
 
         try:
             web_api = self._require_web_api()
@@ -232,10 +231,20 @@ class SlackChannel(BaseChannel):
     async def stop(self) -> None:
         """Stop the Slack client."""
         self._running = False
-        if self._unsubscribe_turn_completed is not None:
-            self._unsubscribe_turn_completed()
-            self._unsubscribe_turn_completed = None
-        self._tool_progress.clear()
+        for unsubscribe in self._turn_subscriptions:
+            unsubscribe()
+        self._turn_subscriptions.clear()
+        pending = [turn.flush_task for turn in self._turns.values() if turn.flush_task is not None]
+        for turn in self._turns.values():
+            turn.cancel_flush()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self._web_client:
+            await asyncio.gather(*(
+                self._set_native_status(self._require_web_api(), chat_id, turn, "active")
+                for (chat_id, _), turn in self._turns.items() if turn.native_processing
+            ))
+        self._turns.clear()
         if self._socket_client:
             try:
                 await self._socket_client.close()
@@ -252,9 +261,16 @@ class SlackChannel(BaseChannel):
     def prepare_tool_events(self, msg: OutboundMessage) -> OutboundMessage:
         return msg
 
-    async def _queue_turn_completion(self, event: TurnCompleted) -> None:
-        # Agent lifecycle subscribers only enqueue. Keep cleanup ordered after
-        # the tool events already queued for the same Slack conversation.
+    @property
+    def has_pending_delivery(self) -> bool:
+        return any(turn.flush_task is not None for turn in self._turns.values())
+
+    async def _queue_turn_event(
+        self, event: SessionTurnStarted | TurnCompleted | TurnRunStatusChanged,
+    ) -> None:
+        # Use the same delivery queue as tool activity and the final reply.
+        if isinstance(event, TurnRunStatusChanged) and event.status != "idle":
+            return
         context = event.context
         if context.channel == self.name:
             await self.bus.publish_event(
@@ -263,6 +279,8 @@ class SlackChannel(BaseChannel):
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through Slack."""
+        if msg.metadata.get(_NATIVE_STOP_META) is True and isinstance(msg.event, CommandResultEvent):
+            return  # The cancelled turn confirms the native stop in its own message.
         if isinstance(msg.event, ContextCompactionEvent) and not (
             msg.event.notify or self.show_compaction_notices
         ):
@@ -288,13 +306,55 @@ class SlackChannel(BaseChannel):
 
             event = msg.event
             is_progress = isinstance(event, ProgressEvent)
-            if isinstance(event, TurnCompleted) or (isinstance(event, ProgressEvent) and event.tool_events):
-                request_id = slack_meta.get("request_id") or event_meta.get("ts")
-                if isinstance(request_id, str) and request_id and self.send_tool_hints:
-                    await self._send_tool_progress(web_api, (target_chat_id, request_id), thread_ts_param, event)
+            input_ts = event_meta.get("ts")
+            request_id = slack_meta.get("request_id") or input_ts
+            key = (target_chat_id, request_id) if isinstance(request_id, str) and request_id else None
+            turn = self._turns.get(key) if key else None
+            if isinstance(event, SessionTurnStarted):
+                if key is not None and turn is None:
+                    turn = self._new_turn(thread_ts_param, slack_meta.get("channel_type"), target_chat_id)
+                    initiator = event_meta.get("user") or slack_meta.get("user")
+                    if isinstance(initiator, str) and initiator:
+                        turn.initiator_user_id = initiator
+                    self._turns[key] = turn
+                    turn.native_processing = await self._set_native_status(web_api, target_chat_id, turn, "processing")
+                return
+            if isinstance(event, TurnCompleted | TurnRunStatusChanged):
+                if key is not None and turn is not None:
+                    outcome = event.outcome if isinstance(event, TurnCompleted) else turn.outcome or "cancelled"
+                    await self._finish_turn(web_api, key, turn, outcome, input_ts)
+                return
+            if isinstance(event, ProgressFlush):
+                if turn is not None and event is turn.flush_event:
+                    await self._flush_progress(web_api, target_chat_id, turn)
+                return
+            if isinstance(event, RetryStatusEvent) and (not self.send_progress or key is None):
+                return
+            if key is not None and isinstance(event, ProgressEvent | RetryStatusEvent):
+                if isinstance(event, ProgressEvent) and (
+                    not self.allows_progress(event) or not (event.tool_events or msg.content)
+                ):
+                    return
+                if turn is None:
+                    turn = self._new_turn(thread_ts_param, slack_meta.get("channel_type"), target_chat_id)
+                    self._turns[key] = turn
+                urgent = turn.observe(event)
+                if not turn.response_sent:
+                    self._schedule_progress(msg, turn, urgent=urgent)
+                return
+            if isinstance(event, ProgressEvent) and event.tool_events:
                 return
 
-            if msg.content or (not is_progress and not msg.media):
+            outcome = msg.metadata.get(OUTBOUND_META_TURN_RESPONSE)
+            asks_for_reply = msg.metadata.get(OUTBOUND_META_WAIT_FOR_REPLY) is True
+            is_turn_reply = turn is not None and (isinstance(outcome, str) or asks_for_reply)
+            if turn is not None and is_turn_reply:
+                await self._deliver_turn_reply(
+                    web_api, target_chat_id, turn, msg,
+                    outcome=outcome if isinstance(outcome, str) else None,
+                    asks_for_reply=asks_for_reply,
+                )
+            elif msg.content or (not is_progress and not msg.media):
                 await self._send_text(web_api, target_chat_id, thread_ts_param, msg)
 
             for media_path in msg.media or []:
@@ -307,9 +367,8 @@ class SlackChannel(BaseChannel):
                 except Exception:
                     self.logger.exception("Failed to upload file {}", media_path)
 
-            if not is_progress:
-                ts = event_meta.get("ts")
-                await self._update_react_emoji(origin_chat_id, ts if isinstance(ts, str) else None)
+            if not is_progress and turn is None:
+                await self._update_react_emoji(origin_chat_id, input_ts if isinstance(input_ts, str) else None)
 
         except Exception:
             self.logger.exception("Error sending message")
@@ -317,86 +376,194 @@ class SlackChannel(BaseChannel):
 
     async def _send_text(
         self, web_api: _SlackWebAPI, chat_id: str, thread_ts: str | None, msg: OutboundMessage,
-    ) -> None:
+        *, edit_ts: str | None = None, summary: ProgressSummary | None = None, use_container: bool = True,
+    ) -> bool:
+        """Deliver the answer, returning whether it replaced a progress message."""
         # Slack renders these blocks in place of text, which remains available
         # for notifications and screen readers.
         mrkdwn = self._to_mrkdwn(msg.content) if msg.content else " "
-        actions = self._build_action_blocks(msg.buttons)
+        actions = self._build_action_blocks(
+            msg.buttons,
+            continue_dm=(msg.metadata.get(OUTBOUND_META_WAIT_FOR_REPLY) is True and not thread_ts and chat_id.startswith("D")),
+        )
+        if len(mrkdwn) > SLACK_EDIT_TEXT_MAX_LEN:
+            edit_ts = None
+        write = web_api.chat_update if edit_ts else web_api.chat_postMessage
+        route = {"channel": chat_id, **({"ts": edit_ts} if edit_ts else {"thread_ts": thread_ts})}
+        summary_blocks = [summary.block(collapsible=use_container)] if summary else []
+        accessible = mrkdwn or " "
+        if summary:
+            limit = SLACK_EDIT_TEXT_MAX_LEN if edit_ts else SLACK_MAX_MESSAGE_LEN
+            for detail in (summary.text, summary.title):
+                if len(accessible) + len(detail) + 2 <= limit:
+                    accessible += f"\n\n{detail}"
+                    break
         if msg.event is None and msg.content.strip() and len(msg.content) <= SLACK_MARKDOWN_MAX_LEN:
             try:
-                await web_api.chat_postMessage(
-                    channel=chat_id, thread_ts=thread_ts, text=mrkdwn or " ",
-                    blocks=[{"type": "markdown", "text": msg.content}, *actions],
+                await write(
+                    **route, text=accessible,
+                    blocks=[{"type": "markdown", "text": msg.content}, *actions, *summary_blocks],
                 )
-                return
+                return bool(edit_ts)
             except SlackApiError as error:
-                if not _slack_rejected_blocks(error):
+                if _slack_error_code(error) not in _BLOCK_ERRORS:
                     raise
                 self.logger.debug("Slack rejected Markdown blocks; using mrkdwn")
 
-        chunks = split_message(mrkdwn, SLACK_MAX_MESSAGE_LEN)
+        chunks = split_message(accessible, SLACK_MAX_MESSAGE_LEN)
         for index, chunk in enumerate(chunks):
-            kwargs: dict[str, Any] = dict(channel=chat_id, text=chunk, thread_ts=thread_ts)
+            kwargs: dict[str, Any] = {}
             if actions and index == len(chunks) - 1:
                 kwargs["blocks"] = [
                     {"type": "section", "text": {"type": "mrkdwn", "text": part}}
                     for part in split_message(chunk, SLACK_SECTION_TEXT_MAX_LEN)
                 ] + actions
-            await web_api.chat_postMessage(**kwargs)
+            await write(**route, text=chunk, **kwargs)
+        return bool(edit_ts)
 
-    async def _send_tool_progress(
-        self,
-        web_api: _SlackWebAPI,
-        key: tuple[str, str],
-        thread_ts: str | None,
-        event: ProgressEvent | TurnCompleted,
+    def _new_turn(self, thread_ts: str | None, channel_type: object, chat_id: str) -> SlackTurn:
+        return SlackTurn(
+            thread_ts,
+            channel_type if isinstance(channel_type, str) and channel_type else self._infer_channel_type(chat_id),
+            asyncio.get_running_loop().time() + SHOW_PROGRESS_AFTER,
+        )
+
+    def _schedule_progress(self, msg: OutboundMessage, turn: SlackTurn, *, urgent: bool) -> None:
+        now = asyncio.get_running_loop().time()
+        if urgent and now < turn.visible_at:
+            turn.visible_at = now
+            turn.cancel_flush()
+        if turn.flush_task is not None:
+            return
+        delay = 0 if urgent else max(turn.visible_at - now, COALESCE_PROGRESS_FOR)
+        event = ProgressFlush()
+
+        async def queue_flush() -> None:
+            if delay:
+                await asyncio.sleep(delay)
+            await self.bus.publish_event(event, channel=msg.channel, chat_id=msg.chat_id, metadata=msg.metadata)
+
+        turn.flush_event = event
+        turn.flush_task = asyncio.create_task(queue_flush())
+
+    async def _flush_progress(self, web_api: _SlackWebAPI, chat_id: str, turn: SlackTurn) -> None:
+        # A failed write can be retried by the manager without blocking the next batch.
+        turn.flush_task = None
+        if not turn.response_sent:
+            await self._write_progress(web_api, chat_id, turn, turn.summarize(), turn.narration)
+        turn.cancel_flush()
+
+    async def _write_progress(
+        self, web_api: _SlackWebAPI, chat_id: str, turn: SlackTurn, summary: ProgressSummary,
+        narration: str = "",
     ) -> None:
-        chat_id, _ = key
-        message = self._tool_progress.get(key)
-        cards = dict(message.cards) if message else {}
-        if isinstance(event, TurnCompleted):
-            for call_id, card in cards.items():
-                if card["status"] == "in_progress":
-                    cards[call_id] = {**card, "status": "error"}
-        else:
-            for tool in event.tool_events or ():
-                call_id, title, phase = tool.get("call_id"), tool.get("name"), tool.get("phase")
-                if not isinstance(call_id, str) or not call_id or not isinstance(title, str) or not title:
-                    continue
-                if not isinstance(phase, str) or (status := _TOOL_PHASES.get(phase)) is None:
-                    continue
-                cards[call_id] = {"type": "task_card", "task_id": call_id, "title": title[:60], "status": status}
-            # Keep the most recent calls visible within Slack's per-message limit.
-            if len(cards) > SLACK_BLOCK_LIMIT:
-                cards = dict(list(cards.items())[-SLACK_BLOCK_LIMIT:])
+        narration = self._to_mrkdwn(narration)[:800]
+        if (summary, narration) == turn.last_progress:
+            return
+        text = f"{narration}\n\n{summary.text}" if narration else summary.text
+        write = web_api.chat_update if turn.message_ts else web_api.chat_postMessage
+        route = {"channel": chat_id, **({"ts": turn.message_ts} if turn.message_ts else {"thread_ts": turn.thread_ts})}
+        blocks = [summary.block(collapsible=turn.use_container)]
+        if narration:
+            blocks.insert(0, {"type": "section", "text": {"type": "mrkdwn", "text": narration}})
+        try:
+            response = await write(**route, text=text, blocks=blocks)
+        except SlackApiError as error:
+            if _slack_error_code(error) not in _BLOCK_ERRORS:
+                raise
+            self.logger.debug("Slack rejected progress blocks; using a text summary")
+            response = await write(**route, text=text)
+            turn.use_container = False
+        if turn.message_ts is None and isinstance(ts := response.get("ts"), str) and ts:
+            turn.message_ts = ts
+        turn.last_progress = (summary, narration)
 
-        if cards and (message is None or cards != message.cards):
-            # Bound each escaped title so chat.update's 4,000-character text
-            # limit still fits an accessible summary of all 50 cards.
-            text = "\n".join(
-                f"{_STATUS_TEXT[card['status']]}: {escape(card['title'], quote=False)[:64]}"
-                for card in cards.values()
-            )
-            write = web_api.chat_update if message else web_api.chat_postMessage
-            kwargs = {"ts": message.ts} if message else {"thread_ts": thread_ts}
-            use_blocks = message.use_blocks if message else True
+    async def _deliver_turn_reply(
+        self, web_api: _SlackWebAPI, chat_id: str, turn: SlackTurn, msg: OutboundMessage, *,
+        outcome: str | None, asks_for_reply: bool,
+    ) -> None:
+        turn.cancel_flush()
+        if not asks_for_reply:
+            turn.interrupt_running_calls()
+        show_details = bool(turn.calls) and (
+            turn.message_ts is not None or asyncio.get_running_loop().time() >= turn.visible_at
+        ) and (not asks_for_reply or turn.message_ts is not None)
+        summary = turn.summarize(outcome=outcome or "completed", asks_for_reply=asks_for_reply) if (
+            show_details or turn.recovered or asks_for_reply
+        ) else None
+        if msg.content or not msg.media:
             try:
-                response = await write(
-                    channel=chat_id, text=text, blocks=list(cards.values()) if use_blocks else None, **kwargs,
+                turn.response_merged = await self._send_text(
+                    web_api, chat_id, turn.thread_ts, msg,
+                    edit_ts=turn.message_ts, summary=summary, use_container=turn.use_container,
                 )
             except SlackApiError as error:
-                if not use_blocks or not _slack_rejected_blocks(error):
+                if turn.message_ts is None or _slack_error_code(error) not in _CANNOT_EDIT:
                     raise
-                self.logger.debug("Slack rejected task cards; using a text status summary")
-                response = await write(channel=chat_id, text=text, **kwargs)
-                use_blocks = False
-            if not isinstance(event, TurnCompleted):
-                ts = message.ts if message else response.get("ts")
-                if isinstance(ts, str) and ts:
-                    self._tool_progress[key] = _ToolProgressMessage(ts, cards, use_blocks)
+                turn.message_ts = None
+                await self._send_text(web_api, chat_id, turn.thread_ts, msg, summary=summary)
+        turn.waiting_for_reply |= asks_for_reply
+        if asks_for_reply and turn.response_merged:
+            turn.waiting_message = (msg, summary)
+        turn.response_sent = True
 
-        if isinstance(event, TurnCompleted):
-            self._tool_progress.pop(key, None)
+    async def _finish_turn(
+        self, web_api: _SlackWebAPI, key: tuple[str, str], turn: SlackTurn,
+        outcome: str, input_ts: object,
+    ) -> None:
+        chat_id, _ = key
+        turn.outcome = outcome
+        turn.cancel_flush()
+        turn.interrupt_running_calls()
+        if turn.native_processing:
+            status = "suspended" if outcome == "completed" and turn.waiting_for_reply and turn.response_sent else "active"
+            await self._set_native_status(web_api, chat_id, turn, status, retry_errors=True)
+            turn.native_processing = False
+        try:
+            if turn.waiting_message is not None:
+                # The message tool may settle after its question has arrived in Slack.
+                question, sent_summary = turn.waiting_message
+                summary = turn.summarize(outcome=outcome)
+                if summary != sent_summary:
+                    await self._send_text(
+                        web_api, chat_id, turn.thread_ts, question,
+                        edit_ts=turn.message_ts, summary=summary, use_container=turn.use_container,
+                    )
+                    turn.waiting_message = None
+            elif not turn.response_merged and (turn.message_ts or (turn.native_stop_requested and outcome == "cancelled")):
+                await self._write_progress(web_api, chat_id, turn, turn.summarize(outcome=outcome))
+        except SlackApiError as error:
+            if _slack_error_code(error) not in _CANNOT_EDIT:
+                raise
+        if isinstance(input_ts, str):
+            await self._update_react_emoji(chat_id, input_ts, done=outcome == "completed" and not turn.waiting_for_reply)
+        self._turns.pop(key, None)
+
+    async def _set_native_status(
+        self, web_api: _SlackWebAPI, chat_id: str, turn: SlackTurn,
+        status: Literal["processing", "active", "suspended"], *, retry_errors: bool = False,
+    ) -> bool:
+        if not turn.thread_ts or (status == "processing" and not self._native_status_available):
+            return False
+        payload = {"channel_id": chat_id, "thread_ts": turn.thread_ts, "status": status}
+        if status == "processing" and turn.initiator_user_id:
+            payload["initiator_user_id"] = turn.initiator_user_id
+        try:
+            await web_api.api_call("agents.sessions.setStatus", json=payload)
+        except SlackApiError as error:
+            code = _slack_error_code(error)
+            if retry_errors and code in _RETRYABLE_STATUS_ERRORS:
+                raise
+            if code in _NATIVE_STATUS_UNAVAILABLE:
+                self._native_status_available = False
+            self.logger.debug("Slack agent status {} failed: {}", status, code)
+            return False
+        except Exception as error:
+            if retry_errors:
+                raise
+            self.logger.debug("Slack agent status {} failed: {}", status, type(error).__name__)
+            return False
+        return True
 
     async def _resolve_target_chat_id(self, target: str) -> str:
         if not self._web_client:
@@ -547,6 +714,9 @@ class SlackChannel(BaseChannel):
         event = _as_json_object(payload.get("event")) or {}
         event_type = event.get("type")
 
+        if event_type == "agent_session_stopped":
+            await self._on_agent_session_stopped(event)
+            return
         if event_type not in ("message", "app_mention"):
             return
 
@@ -673,6 +843,33 @@ class SlackChannel(BaseChannel):
         except Exception:
             self.logger.exception("Error handling message from {}", sender_id)
 
+    async def _on_agent_session_stopped(self, event: dict[str, Any]) -> None:
+        chat_id, thread_ts, sender_id = event.get("channel"), event.get("thread_ts"), event.get("user")
+        if not isinstance(chat_id, str) or not isinstance(thread_ts, str) or not isinstance(sender_id, str) or not sender_id:
+            return
+        event_ts = event.get("event_ts")
+        for (turn_chat_id, request_id), turn in self._turns.items():
+            if (turn_chat_id, turn.thread_ts) != (chat_id, thread_ts) or not turn.native_processing:
+                continue
+            if (
+                turn.native_stop_requested or turn.response_sent or turn.outcome is not None
+                or not self._is_allowed(sender_id, chat_id, turn.channel_type)
+                or (isinstance(event_ts, str) and re.fullmatch(r"\d+\.\d+", request_id) and event_ts < request_id)
+            ):
+                return
+            turn.native_stop_requested = True
+            try:
+                await self._handle_message(
+                    sender_id=sender_id, chat_id=chat_id, content="/stop",
+                    metadata={_NATIVE_STOP_META: True, "slack": {"thread_ts": thread_ts}},
+                    session_key=f"{self.name}:{chat_id}:{thread_ts}",
+                    require_existing_session=True,
+                )
+            except Exception:
+                turn.native_stop_requested = False
+                self.logger.exception("Could not enqueue Slack stop event for {}", chat_id)
+            return
+
     async def _download_slack_file(self, file_info: dict[str, Any]) -> tuple[str | None, str]:
         file_id = str(file_info.get("id") or "file")
         name = str(
@@ -754,11 +951,11 @@ class SlackChannel(BaseChannel):
         if not sender_id or not chat_id or not value:
             return
         message_info = cast(dict[str, Any], payload.get("message") or {})
-        thread_ts = cast(
-            str | None,
-            message_info.get("thread_ts") or message_info.get("ts"),
-        )
         channel_type = self._infer_channel_type(chat_id)
+        action_id = str(action.get("action_id") or "")
+        continue_dm = channel_type == "im" and action_id.startswith("reply_")
+        thread_ts = message_info.get("thread_ts") or (None if continue_dm else message_info.get("ts"))
+        thread_ts = thread_ts if isinstance(thread_ts, str) and thread_ts else None
         if not self._is_allowed(sender_id, chat_id, channel_type):
             return
         session_key = f"slack:{chat_id}:{thread_ts}" if thread_ts else None
@@ -769,7 +966,8 @@ class SlackChannel(BaseChannel):
                 content=value,
                 metadata={
                     "slack": {
-                        "thread_ts": thread_ts, "channel_type": channel_type, "request_id": uuid4().hex,
+                        "thread_ts": thread_ts, "channel_type": channel_type, "request_id": f"button:{uuid4().hex}",
+                        "user": sender_id,
                     },
                 },
                 session_key=session_key,
@@ -841,20 +1039,21 @@ class SlackChannel(BaseChannel):
         return lines
 
     @staticmethod
-    def _build_action_blocks(buttons: list[list[str]]) -> list[dict[str, Any]]:
+    def _build_action_blocks(buttons: list[list[str]], *, continue_dm: bool = False) -> list[dict[str, Any]]:
         """Build the action block shared by native and fallback messages."""
         elements: list[dict[str, Any]] = []
+        action_prefix = "reply_" if continue_dm else "btn_"
         for row in buttons:
             for label in row:
                 elements.append({
                     "type": "button",
                     "text": {"type": "plain_text", "text": label[:75]},
                     "value": label[:75],
-                    "action_id": f"btn_{label[:50]}",
+                    "action_id": f"{action_prefix}{label[:50]}",
                 })
         return [{"type": "actions", "elements": elements[:25]}] if elements else []
 
-    async def _update_react_emoji(self, chat_id: str, ts: str | None) -> None:
+    async def _update_react_emoji(self, chat_id: str, ts: str | None, *, done: bool = True) -> None:
         if not self._web_client or not ts:
             return
         web_api = self._require_web_api()
@@ -866,7 +1065,7 @@ class SlackChannel(BaseChannel):
             )
         except Exception as e:
             self.logger.debug("reactions_remove failed: {}", e)
-        if self.config.done_emoji:
+        if done and self.config.done_emoji:
             try:
                 await web_api.reactions_add(
                     channel=chat_id,

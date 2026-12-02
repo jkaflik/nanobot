@@ -104,6 +104,14 @@ Then DM the bot again, or mention it in a channel:
 - If a DM responds normally without pairing, check that `dm.policy` is `"allowlist"`.
 - If channel messages are ignored, check event subscriptions and group policy.
 
+## Agent status and tool progress
+
+To show Slack's native working status in threads, enable **Agents** in the [Slack app settings](https://api.slack.com/apps) and grant `chat:write`. Subscribe to the `agent_session_stopped` bot event to add Slack's **Stop** button. Ordinary DMs and workspaces without agent sessions use the message reaction as the working indicator.
+
+Nanobot groups tool calls by name in a collapsed summary. It waits two seconds before showing progress, unless a tool fails sooner, then updates the progress message in place with the answer when Slack allows it. Set `channels.slack.sendToolHints` to `false` to hide tool counts, or `channels.slack.sendProgress` to `false` to hide narration and model-retry notices.
+
+When the agent sends a question with the `message` tool's `wait_for_reply` option, Slack marks the thread as waiting for input. The next user reply starts work again in that conversation.
+
 ## Next: memory, automations, MCP tools
 
 - [Chat Apps reference](../chat-apps.md)

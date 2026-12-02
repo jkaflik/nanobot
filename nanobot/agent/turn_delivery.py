@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from nanobot.bus.delivery import DeliveryRequest
-from nanobot.bus.events import InboundMessage, OutboundMessage
+from nanobot.bus.events import OUTBOUND_META_TURN_RESPONSE, InboundMessage, OutboundMessage
 from nanobot.bus.notification_delivery import notification_is_deliverable
 from nanobot.bus.outbound_events import (
     RetryStatusEvent,
@@ -363,6 +363,16 @@ class TurnDelivery:
         if response is not None:
             completed_channel = response.channel
             completed_chat_id = response.chat_id
+            if (
+                publish_completion
+                and self.route.publish_lifecycle
+                and self.route.channel == "slack"
+                and (response.channel, response.chat_id) == (self.route.channel, self.route.chat_id)
+                and (response.event is None or isinstance(response.event, TurnFailureNotice))
+            ):
+                response = dataclasses.replace(response, metadata={
+                    **response.metadata, OUTBOUND_META_TURN_RESPONSE: "failed" if failure else "completed",
+                })
             generation = self.route.metadata.get(HISTORY_GENERATION_METADATA_KEY)
             if generation is not None and (response.channel, response.chat_id) == (self.route.channel, self.route.chat_id):
                 response = dataclasses.replace(response, metadata={**response.metadata, HISTORY_GENERATION_METADATA_KEY: generation})

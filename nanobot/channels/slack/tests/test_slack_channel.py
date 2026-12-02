@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -16,21 +17,29 @@ except ImportError:
 
 from slack_sdk.errors import SlackApiError
 
-from nanobot.bus.events import OutboundMessage
+from nanobot.agent.tools.context import RequestContext, request_context
+from nanobot.agent.tools.message import MessageTool
+from nanobot.agent.turn_delivery import TurnDeliveryFactory
+from nanobot.bus.events import InboundMessage, OutboundMessage
 from nanobot.bus.outbound_events import ProgressEvent
 from nanobot.bus.queue import MessageBus
-from nanobot.bus.runtime_events import RuntimeEventPublisher
 from nanobot.channels.manager import ChannelManager
 from nanobot.channels.slack.runtime import SLACK_MAX_MESSAGE_LEN, SlackChannel, SlackConfig
 from nanobot.config.network import NetworkConfig
 from nanobot.config.schema import Config
+from nanobot.events import RetryStatusEvent
 
 
 class _FakeAsyncWebClient:
     def __init__(self) -> None:
         self.chat_post_calls: list[dict[str, object | None]] = []
         self.chat_update_calls: list[dict[str, object | None]] = []
+        self.posts: asyncio.Queue[dict[str, object | None]] = asyncio.Queue()
+        self.updates: asyncio.Queue[dict[str, object | None]] = asyncio.Queue()
+        self.statuses: asyncio.Queue[dict[str, str]] = asyncio.Queue()
         self.reject_block_type: str | None = None
+        self.reject_status: str | None = None
+        self.reject_update: str | None = None
         self.file_upload_calls: list[dict[str, object | None]] = []
         self.reactions_add_calls: list[dict[str, object | None]] = []
         self.reactions_remove_calls: list[dict[str, object | None]] = []
@@ -61,6 +70,7 @@ class _FakeAsyncWebClient:
         if blocks is not None:
             call["blocks"] = blocks
         self.chat_post_calls.append(call)
+        self.posts.put_nowait(call)
         return {"ts": f"1700000001.{len(self.chat_post_calls):06d}"}
 
     async def chat_update(
@@ -71,8 +81,20 @@ class _FakeAsyncWebClient:
         text: str,
         blocks: list[dict[str, object]] | None = None,
     ) -> dict[str, str]:
-        self.chat_update_calls.append({"channel": channel, "ts": ts, "text": text, "blocks": blocks})
+        if self.reject_update:
+            raise SlackApiError("Slack rejected the edit", {"error": self.reject_update})
+        if blocks and any(block["type"] == self.reject_block_type for block in blocks):
+            raise SlackApiError("Slack rejected the blocks", {"error": "invalid_blocks"})
+        update = {"channel": channel, "ts": ts, "text": text, "blocks": blocks}
+        self.chat_update_calls.append(update)
+        self.updates.put_nowait(update)
         return {"ts": ts}
+
+    async def api_call(self, api_method: str, *, json: dict[str, str]) -> None:
+        assert api_method == "agents.sessions.setStatus"
+        if self.reject_status:
+            raise SlackApiError("Slack rejected the status", {"error": self.reject_status})
+        self.statuses.put_nowait(json)
 
     async def files_upload_v2(
         self,
@@ -163,18 +185,8 @@ async def test_send_uses_thread_for_channel_messages() -> None:
     assert fake_web.file_upload_calls[0]["thread_ts"] == "1700000000.000100"
 
 
-@pytest.mark.parametrize(
-    "chat_id, thread_ts, show_tools, reject_cards",
-    [
-        ("C123", "1700000000.000100", True, False),
-        ("D123", None, True, False),
-        ("C123", "1700000000.000100", False, False),
-        ("D123", None, True, True),
-    ],
-)
-async def test_slack_tool_cards_follow_the_turn_and_visibility_setting(
-    monkeypatch, tmp_path, chat_id: str, thread_ts: str | None, show_tools: bool, reject_cards: bool,
-) -> None:
+@asynccontextmanager
+async def _running_slack(monkeypatch, tmp_path, *, show_tools: bool = True, send_progress: bool = True, **settings):
     bus = MessageBus()
     manager = ChannelManager(
         Config.model_validate({"channels": {"websocket": {"enabled": False}}}),
@@ -182,87 +194,209 @@ async def test_slack_tool_cards_follow_the_turn_and_visibility_setting(
     )
     channel = manager._build_channel(SlackChannel, {
         "enabled": True, "botToken": "xoxb-test", "appToken": "xapp-test",
-        "sendProgress": not show_tools, "sendToolHints": show_tools,
+        "sendProgress": send_progress, "sendToolHints": show_tools, **settings,
     })
     manager.channels["slack"] = channel
     fake_web = _FakeAsyncWebClient()
-    if reject_cards:
-        fake_web.reject_block_type = "task_card"
     connected = asyncio.Event()
-    delivered = asyncio.Event()
-    final_answer = "Ready"
-    original_post = fake_web.chat_postMessage
-
-    async def post(**kwargs):
-        response = await original_post(**kwargs)
-        if kwargs["text"] == final_answer:
-            delivered.set()
-        return response
-
     fake_web.auth_test = AsyncMock(return_value={"user_id": "U42"})
-    fake_web.chat_postMessage = post
     monkeypatch.setattr("nanobot.channels.slack.runtime.AsyncWebClient", lambda **_: fake_web)
     monkeypatch.setattr("nanobot.channels.slack.runtime.SocketModeClient", lambda **_: SimpleNamespace(
         socket_mode_request_listeners=[], connect=AsyncMock(side_effect=connected.set), close=AsyncMock(),
     ))
-    metadata = {"slack": {
-        "thread_ts": thread_ts,
-        "event": {"channel": chat_id, "ts": "1700000000.000200"},
-    }}
     manager_task = asyncio.create_task(manager.start_all())
     try:
         await asyncio.wait_for(connected.wait(), timeout=2)
-        for event in (
-            ProgressEvent(content="Thinking"),
-            ProgressEvent(tool_hint=True, tool_events=[
-                {"phase": "start", "call_id": "search", "name": "web_search", "arguments": {"query": "private"}},
-                {"phase": "start", "call_id": "read", "name": "read_file"},
-            ]),
-            ProgressEvent(tool_events=[
-                {"phase": "end", "call_id": "search", "name": "web_search", "result": "private"},
-                {"phase": "error", "call_id": "read", "name": "read_file", "error": "private"},
-            ]),
-            ProgressEvent(tool_hint=True, tool_events=[
-                {"phase": "start", "call_id": "fetch", "name": "web_fetch"},
-            ]),
-        ):
-            await bus.publish_event(event, channel="slack", chat_id=chat_id, metadata=metadata)
-        await RuntimeEventPublisher(bus).turn_completed(
-            channel="slack", chat_id=chat_id, session_key=f"slack:{chat_id}",
-            metadata=metadata, outcome="cancelled",
-        )
-        await bus.publish_outbound(OutboundMessage(channel="slack", chat_id=chat_id, content=final_answer))
-        await asyncio.wait_for(delivered.wait(), timeout=2)
+        yield bus, channel, fake_web
     finally:
         await manager.stop_all()
         await manager_task
 
-    first, final = fake_web.chat_post_calls
-    assert final["text"] == final_answer
-    assert first["thread_ts"] == thread_ts
-    if not show_tools:
-        assert first["text"] == "Thinking"
-        assert not fake_web.chat_update_calls
-        return
 
-    assert first["text"] == "In progress: web_search\nIn progress: read_file"
-    assert [call["text"] for call in fake_web.chat_update_calls] == [
-        "Complete: web_search\nError: read_file",
-        "Complete: web_search\nError: read_file\nIn progress: web_fetch",
-        "Complete: web_search\nError: read_file\nError: web_fetch",
-    ]
-    assert all(call["ts"] == "1700000001.000001" for call in fake_web.chat_update_calls)
-    if reject_cards:
-        assert "blocks" not in first
-        assert all(call["blocks"] is None for call in fake_web.chat_update_calls)
-        return
+def _slack_turn(bus, chat_id: str, thread_ts: str | None, *, input_ts: str = "1700000000.000200"):
+    metadata = {"slack": {
+        "thread_ts": thread_ts,
+        "channel_type": "im" if chat_id.startswith("D") else "channel",
+        "event": {"channel": chat_id, "ts": input_ts, "user": "U1"},
+    }}
+    session_key = f"slack:{chat_id}:{thread_ts}" if thread_ts else None
+    msg = InboundMessage("slack", "U1", chat_id, "Work", metadata=metadata, session_key_override=session_key)
+    return TurnDeliveryFactory(bus).create(msg, msg.session_key)
 
-    assert first["blocks"] == [
-        {"type": "task_card", "task_id": "search", "title": "web_search", "status": "in_progress"},
-        {"type": "task_card", "task_id": "read", "title": "read_file", "status": "in_progress"},
-    ]
-    last_cards = fake_web.chat_update_calls[-1]["blocks"]
-    assert [card["status"] for card in last_cards] == ["complete", "error", "error"]
+
+@pytest.mark.parametrize("chat_id, thread_ts, reject_container", [
+    ("C123", "1700000000.000100", False), ("D123", None, True),
+])
+async def test_slack_groups_tools_and_turns_progress_into_the_final_reply(
+    monkeypatch, tmp_path, chat_id, thread_ts, reject_container,
+) -> None:
+    monkeypatch.setattr("nanobot.channels.slack.runtime.SHOW_PROGRESS_AFTER", 0.05)
+    monkeypatch.setattr("nanobot.channels.slack.runtime.COALESCE_PROGRESS_FOR", 0.01)
+    async with _running_slack(monkeypatch, tmp_path) as (bus, _, web):
+        if reject_container:
+            web.reject_block_type = "container"
+        turn = _slack_turn(bus, chat_id, thread_ts)
+        await turn.started()
+        if thread_ts:
+            assert await asyncio.wait_for(web.statuses.get(), 2) == {
+                "status": "processing", "channel_id": chat_id, "thread_ts": thread_ts, "initiator_user_id": "U1",
+            }
+        await turn.events.emit(ProgressEvent(tool_hint=True, tool_events=[{
+            "phase": "start", "call_id": "a", "name": "mcp_linear_list_issues", "arguments": {"query": "private"},
+        }]))
+        await turn.events.emit(ProgressEvent(tool_hint=True, tool_events=[{
+            "phase": "start", "call_id": "b", "name": "mcp_linear_list_issues",
+        }]))
+        preview = await asyncio.wait_for(web.posts.get(), 2)
+        assert preview["thread_ts"] == thread_ts
+        assert preview["text"] == "Tools · 2 calls · 2 running\nmcp_linear_list_issues ×2 — 2 running"
+        if not reject_container:
+            [container] = preview["blocks"]
+            assert container["type"] == "container" and container["default_collapsed"]
+
+        await turn.events.emit(ProgressEvent(tool_events=[
+            {"phase": "end", "call_id": "a", "name": "mcp_linear_list_issues", "result": "private"},
+            {"phase": "error", "call_id": "b", "name": "mcp_linear_list_issues", "error": "private"},
+        ]))
+        await turn.events.emit(RetryStatusEvent("waiting", 1, 3, "timeout"))
+        await turn.events.emit(RetryStatusEvent("waiting", 1, 3, "timeout"))
+        retry = await asyncio.wait_for(web.updates.get(), 2)
+        assert "Retrying…" in retry["text"]
+        assert "mcp_linear_list_issues ×2 — 1 complete · 1 error" in retry["text"]
+        await turn.events.emit(RetryStatusEvent("recovered", 2, 3, "timeout"))
+        await turn.complete(OutboundMessage(
+            "slack", chat_id, "# Ready", metadata=turn.route.metadata, buttons=[["Next"]],
+        ), publish_completion=True)
+        answer = await asyncio.wait_for(web.updates.get(), 2)
+        assert answer["ts"] == retry["ts"] == "1700000001.000001"
+        assert answer["text"].startswith("*Ready*")
+        assert "Completed after retry" in answer["text"]
+        assert [block["type"] for block in answer["blocks"]] == [
+            "markdown", "actions", "section" if reject_container else "container",
+        ]
+        if thread_ts:
+            assert (await asyncio.wait_for(web.statuses.get(), 2))["status"] == "active"
+        else:
+            assert web.statuses.empty()
+        assert len(web.chat_post_calls) == 1
+        assert len(web.chat_update_calls) == 2
+
+
+@pytest.mark.parametrize("show_tools, send_progress", [(True, False), (False, True)])
+async def test_fast_slack_turn_only_posts_the_answer(monkeypatch, tmp_path, show_tools, send_progress) -> None:
+    async with _running_slack(
+        monkeypatch, tmp_path, show_tools=show_tools, send_progress=send_progress,
+    ) as (bus, _, web):
+        turn = _slack_turn(bus, "D123", None)
+        await turn.started()
+        for phase in ("start", "end" if show_tools else "error"):
+            await turn.events.emit(ProgressEvent(tool_hint=phase == "start", tool_events=[
+                {"phase": phase, "call_id": "a", "name": "read_file"},
+            ]))
+        await turn.complete(OutboundMessage(
+            "slack", "D123", "Ready", metadata=turn.route.metadata,
+        ), publish_completion=True)
+        answer = await asyncio.wait_for(web.posts.get(), 2)
+        assert answer["blocks"] == [{"type": "markdown", "text": "Ready"}]
+        assert not web.chat_update_calls
+
+
+async def test_slack_delivers_the_answer_when_status_and_progress_edits_are_unavailable(
+    monkeypatch, tmp_path,
+) -> None:
+    async with _running_slack(monkeypatch, tmp_path) as (bus, _, web):
+        thread_ts = "1700000000.000100"
+        web.reject_status = "feature_disabled"
+        turn = _slack_turn(bus, "C123", thread_ts)
+        await turn.started()
+        await turn.events.emit(ProgressEvent(tool_events=[
+            {"phase": "error", "call_id": "a", "name": "read_file"},
+        ]))
+        preview = await asyncio.wait_for(web.posts.get(), 1)
+        assert preview["thread_ts"] == thread_ts
+        assert "1 error" in preview["text"]
+        web.reject_update = "edit_window_closed"
+        await turn.complete(OutboundMessage(
+            "slack", "C123", "# Ready", metadata=turn.route.metadata,
+        ), publish_completion=True)
+        answer = await asyncio.wait_for(web.posts.get(), 2)
+        assert answer["thread_ts"] == thread_ts
+        assert answer["blocks"][0] == {"type": "markdown", "text": "# Ready"}
+        assert "read_file ×1" in answer["text"]
+
+
+async def test_explicit_slack_question_waits_and_next_turn_resumes(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr("nanobot.channels.slack.runtime.SHOW_PROGRESS_AFTER", 0.02)
+    monkeypatch.setattr("nanobot.channels.slack.runtime.COALESCE_PROGRESS_FOR", 0.01)
+    async with _running_slack(monkeypatch, tmp_path) as (bus, _, web):
+        thread_ts = "1700000000.000100"
+        turn = _slack_turn(bus, "C123", thread_ts)
+        await turn.started()
+        assert (await asyncio.wait_for(web.statuses.get(), 2))["status"] == "processing"
+        await turn.events.emit(ProgressEvent(tool_hint=True, tool_events=[
+            {"phase": "start", "call_id": "question", "name": "message"},
+        ]))
+        await asyncio.wait_for(web.posts.get(), 2)
+        message = MessageTool(send_callback=bus.publish_outbound)
+        with request_context(RequestContext(channel="slack", chat_id="C123", metadata=turn.route.metadata)):
+            await message.execute(content="Which file?", wait_for_reply=True, buttons=[["README.md"]])
+        await turn.events.emit(ProgressEvent(tool_events=[
+            {"phase": "end", "call_id": "question", "name": "message"},
+        ]))
+        await turn.complete(None, publish_completion=True)
+        prompt = await asyncio.wait_for(web.updates.get(), 2)
+        settled = await asyncio.wait_for(web.updates.get(), 2)
+        assert prompt["ts"] == settled["ts"] == "1700000001.000001"
+        assert settled["text"].startswith("Which file?")
+        assert "Waiting for your reply" in settled["text"]
+        assert "message ×1 — 1 complete" in settled["text"]
+        assert (await asyncio.wait_for(web.statuses.get(), 2))["status"] == "suspended"
+        next_turn = _slack_turn(bus, "C123", thread_ts, input_ts="1700000000.000300")
+        await next_turn.started()
+        assert (await asyncio.wait_for(web.statuses.get(), 2))["status"] == "processing"
+
+
+async def test_reply_button_continues_the_unthreaded_slack_dm(monkeypatch, tmp_path) -> None:
+    async with _running_slack(monkeypatch, tmp_path) as (bus, channel, web):
+        turn = _slack_turn(bus, "D123", None)
+        await turn.started()
+        message = MessageTool(send_callback=bus.publish_outbound)
+        with request_context(RequestContext(channel="slack", chat_id="D123", metadata=turn.route.metadata)):
+            await message.execute(content="Which file?", wait_for_reply=True, buttons=[["README.md"]])
+        await turn.complete(None, publish_completion=True)
+        prompt = await asyncio.wait_for(web.posts.get(), 2)
+        button = prompt["blocks"][1]["elements"][0]
+        req = SimpleNamespace(type="interactive", envelope_id="answer", payload={
+            "actions": [button], "user": {"id": "U1"}, "channel": {"id": "D123"},
+            "message": {"ts": "1700000001.000001"},
+        })
+        await channel._on_socket_request(SimpleNamespace(send_socket_mode_response=AsyncMock()), req)
+        reply = await asyncio.wait_for(bus.consume_inbound(), 2)
+        assert reply.content == "README.md"
+        assert reply.session_key == turn.session_key == "slack:D123"
+        assert reply.metadata["slack"]["thread_ts"] is None
+
+
+async def test_slack_native_stop_targets_the_active_thread(monkeypatch, tmp_path) -> None:
+    async with _running_slack(monkeypatch, tmp_path) as (bus, channel, web):
+        thread_ts = "1700000000.000100"
+        turn = _slack_turn(bus, "C123", thread_ts)
+        await turn.started()
+        assert (await asyncio.wait_for(web.statuses.get(), 2))["status"] == "processing"
+        client = SimpleNamespace(send_socket_mode_response=AsyncMock())
+        stop = SimpleNamespace(type="events_api", envelope_id="stop", payload={"event": {
+            "type": "agent_session_stopped", "channel": "C123", "thread_ts": thread_ts,
+            "user": "U1", "event_ts": "1700000000.000300",
+        }})
+        await channel._on_socket_request(client, stop)
+        await channel._on_socket_request(client, stop)
+        request = await asyncio.wait_for(bus.consume_inbound(), 2)
+        assert (request.content, request.session_key) == ("/stop", f"slack:C123:{thread_ts}")
+        assert bus.inbound.empty()
+        await turn.cancelled()
+        assert (await asyncio.wait_for(web.statuses.get(), 2))["status"] == "active"
+        stopped = await asyncio.wait_for(web.posts.get(), 2)
+        assert (stopped["text"], stopped["thread_ts"]) == ("Stopped", thread_ts)
 
 
 @pytest.mark.asyncio

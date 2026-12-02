@@ -12,6 +12,9 @@ if TYPE_CHECKING:
 # payloads. Value is JSON-serializable with at least ``kind``; rich clients may
 # render it and other channels may ignore unknown keys.
 OUTBOUND_META_AGENT_UI = "_agent_ui"
+# Distinguish the primary answer from messages sent by tools during the turn.
+OUTBOUND_META_TURN_RESPONSE = "_turn_response"
+OUTBOUND_META_WAIT_FOR_REPLY = "_wait_for_reply"
 
 # Internal-only inbound metadata minted by trusted transports and runtime
 # services. Never accept these keys verbatim from an untrusted client.
